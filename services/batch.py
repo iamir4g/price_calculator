@@ -87,6 +87,23 @@ def _parse_number(raw: Any) -> float:
 parse_number = _parse_number  # public alias (used by the UI)
 
 
+def parse_quantities(text: str, *, max_qty: int = 1000) -> list[int]:
+    """Parse '2, 8 10' / Persian digits into a sorted unique list of order quantities."""
+    import re
+
+    cleaned = str(text).translate(_DIGITS)
+    parts = [p for p in re.split(r"[,\s،؛;]+", cleaned) if p]
+    if not parts:
+        raise ValueError("empty")
+    quantities = set()
+    for part in parts:
+        value = int(part)  # ValueError on junk
+        if not 1 <= value <= max_qty:
+            raise ValueError("range")
+        quantities.add(value)
+    return sorted(quantities)
+
+
 def _find_column(columns: list[str], hints: tuple[str, ...]) -> str | None:
     for col in columns:
         low = str(col).strip().lower()

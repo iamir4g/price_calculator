@@ -448,3 +448,46 @@ def list_price_for_discount(
     keep = 1.0 - discount_pct / 100.0
     list_price = _round_up(final_price / keep, grid)
     return list_price, list_price * keep
+
+
+ProfitStatus = Literal["loss", "breakeven", "below_floor", "ok"]
+
+
+def profit_status(
+    profit: float,
+    profit_pct: float,
+    *,
+    breakeven_band_pct: float = 1.0,
+    floor_pct: float | None = None,
+) -> ProfitStatus:
+    """
+    Classify a result:
+
+    * ``loss``        - profit below zero
+    * ``breakeven``   - profit is >= 0 but below ``breakeven_band_pct`` of the buy price
+    * ``below_floor`` - above break-even but below your profit floor (``floor_pct``)
+    * ``ok``          - otherwise
+    """
+    if profit < 0:
+        return "loss"
+    if profit_pct < breakeven_band_pct:
+        return "breakeven"
+    if floor_pct is not None and profit_pct < floor_pct:
+        return "below_floor"
+    return "ok"
+
+
+def min_profitable_quantity(
+    base_price: float,
+    settings: Mapping[str, Any],
+    unit_price: float,
+    currency: Currency | None = None,
+    *,
+    max_qty: int = 200,
+) -> int | None:
+    """Smallest order quantity (1..max_qty) that makes a profit at ``unit_price`` per unit."""
+    for q in range(1, max_qty + 1):
+        r = calculate_price(base_price * q, settings, currency=currency, fixed_sell_price=unit_price * q)
+        if r.profit >= 0:
+            return q
+    return None

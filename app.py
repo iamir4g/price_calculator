@@ -12,6 +12,7 @@ import streamlit as st
 
 from services.batch import (
     parse_number,
+    parse_quantities,
     detect_base_price_column,
     process_dataframe,
     read_upload,
@@ -25,6 +26,8 @@ from services.calculator import (
     convert_amount,
     format_amount,
     list_price_for_discount,
+    min_profitable_quantity,
+    profit_status,
 )
 from services.report import (
     BuyPriceStore,
@@ -1021,6 +1024,266 @@ def tab_report(store: SettingsStore) -> None:
     )
 
 
+_STATUS_LABEL = {
+    "loss": "ضرر",
+    "breakeven": "سر‌به‌سر",
+    "below_floor": "زیر کف سود",
+    "ok": "سودده",
+}
+
+
+def _show_status(prefix: str, status: str, profit: float, profit_pct: float, currency: Currency) -> None:
+    text = f"{prefix}: {_STATUS_LABEL[status]} — سود خالص {format_amount(profit, currency)} ({profit_pct:.1f}٪ از قیمت خرید)"
+    if status == "loss":
+        st.error("⛔ " + text)
+    elif status == "breakeven":
+        st.warning("⚠️ " + text)
+    elif status == "below_floor":
+        st.warning("🔸 " + text)
+    else:
+        st.success("✅ " + text)
+
+
+def tab_blackfriday(store: SettingsStore) -> None:
+    active = store.get_active_platform()
+    if not active:
+        st.warning("ابتدا یک پلتفرم در تب تنظیمات بسازید.")
+        return
+    platform_id = active["id"]
+    currency: Currency = active.get("default_currency", "toman")  # type: ignore[assignment]
+    currency_label = "تومان" if currency == "toman" else "ریال"
+
+    st.subheader("ستاپ بلک‌فرایدی")
+    st.caption(
+        "همان درصدها و هزینه‌های پلتفرم فعال؛ فقط سود هدف را پایین بیاورید تا به قیمت مناسب کمپین برسید. "
+        "اگر سود به سر‌به‌سر یا ضرر برسد، هشدار می‌دهد."
+    )
+
+    mode = st.radio(
+        "ورودی قیمت",
+        options=["قیمت لیست تولیدکننده", "قیمت خرید واقعی"],
+        horizontal=True,
+        key="bf_input_mode",
+    )
+    buy_mode = mode == "قیمت خرید واقعی"
+    cfg = {**active, "partner_discount_pct": 0.0} if buy_mode else dict(active)
+
+    raw = st.text_input(
+        f"{mode} ({currency_label})",
+        key="bf_price_text",
+        placeholder="مثلاً 1,340,000",
+        on_change=_format_money_input,
+        args=("bf_price_text",),
+    )
+    if not raw.strip():
+        st.info("قیمت را وارد کنید.")
+        return
+    try:
+        base_price = parse_number(raw)
+    except ValueError:
+        st.error("قیمت نامعتبر است.")
+        return
+    if base_price <= 0:
+        st.info("قیمت باید بیشتر از صفر باشد.")
+        return
+
+    default_profit = min(max(float(active.get("profit_pct", 10.0)), -10.0), 25.0)
+    c1, c2 = st.columns(2)
+    with c1:
+        profit_target = st.slider(
+            "سود هدف بلک‌فرایدی (٪ از قیمت خرید)",
+            min_value=-10.0,
+            max_value=25.0,
+            value=default_profit,
+            step=0.1,
+            key=f"bf_profit_{platform_id}",
+        )
+    with c2:
+        band = st.number_input(
+            "آستانه هشدار سر‌به‌سر (٪)",
+            min_value=0.0,
+            max_value=10.0,
+            value=1.0,
+            step=0.5,
+            key="bf_band",
+            help="سودی بین صفر و این درصد از قیمت خرید «سر‌به‌سر» حساب می‌شود.",
+        )
+    floor_pct = float(active.get("floor_profit_pct", 3.0))
+
+    manual_raw = st.text_input(
+        f"قیمت هدف کمپین، دستی ({currency_label}) — اختیاری",
+        key="bf_manual_price_text",
+        placeholder="اگر پر شود به‌جای قیمت حاصل از اسلایدر استفاده می‌شود",
+        on_change=_format_money_input,
+        args=("bf_manual_price_text",),
+    )
+    current_raw = st.text_input(
+        f"قیمت فعلی در پلتفرم ({currency_label}) — اختیاری، برای محاسبه درصد تخفیف",
+        key="bf_current_price_text",
+        on_change=_format_money_input,
+        args=("bf_current_price_text",),
+    )
+
+    try:
+        slider_quote = calculate_price(base_price, {**cfg, "profit_pct": profit_target}, currency=currency)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    price = slider_quote.sell_price
+    source = "اسلایدر سود"
+    if manual_raw.strip():
+        try:
+            manual = parse_number(manual_raw)
+            if manual > 0:
+                price = manual
+                source = "قیمت دستی"
+        except ValueError:
+            st.error("قیمت دستی نامعتبر است.")
+
+    result = calculate_price(base_price, cfg, currency=currency, fixed_sell_price=price)
+    be = calculate_price(base_price, {**cfg, "profit_pct": 0.0}, currency=currency)
+
+    st.subheader("نتیجه")
+    r1, r2 = st.columns(2)
+    with r1:
+        render_amount_card(f"قیمت فروش در کمپین ({source})", result.sell_price, currency, highlight=True)
+        render_amount_card("قیمت خرید شما", result.effective_base, currency)
+        render_amount_card("قیمت سر‌به‌سر (سود صفر، سفارش تک‌عددی)", be.sell_price, currency)
+    with r2:
+        render_amount_card(
+            f"سود خالص هر عدد ({result.actual_profit_pct:.1f}٪ از قیمت خرید)",
+            result.profit,
+            currency,
+        )
+        render_amount_card(
+            "هزینه ارسال سفارش تک‌عددی",
+            result.shipping,
+            currency,
+            badge=result.shipping_badge,
+        )
+        render_amount_card("مبلغ خالص دریافتی از پلتفرم", result.net_received, currency)
+
+    if current_raw.strip():
+        try:
+            current = parse_number(current_raw)
+            if current > 0:
+                disc = (1 - result.sell_price / current) * 100
+                st.info(f"این قیمت {disc:.1f}٪ نسبت به قیمت فعلی ({format_amount(current, currency)}) تخفیف است.")
+        except ValueError:
+            st.error("قیمت فعلی نامعتبر است.")
+
+    # ---- warnings (single-unit order = worst case, typical order = realistic) ----
+    typical = max(int(active.get("bundle_quantity", 3)), 1)
+    s1 = profit_status(result.profit, result.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+    _show_status("سفارش ۱ عددی", s1, result.profit, result.actual_profit_pct, currency)
+    if typical > 1:
+        rt = calculate_price(
+            base_price * typical, cfg, currency=currency, fixed_sell_price=result.sell_price * typical
+        )
+        st_t = profit_status(rt.profit / typical, rt.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+        _show_status(f"سفارش {typical} عددی", st_t, rt.profit / typical, rt.actual_profit_pct, currency)
+    min_q = min_profitable_quantity(base_price, cfg, result.sell_price, currency)
+    if s1 == "loss":
+        if min_q is None:
+            st.error("در این قیمت در هیچ تعداد سفارشی سودی نمی‌ماند. قیمت را بالاتر ببرید.")
+        else:
+            st.warning(f"در این قیمت فقط سفارش‌های {min_q} عدد به بالا سودده‌اند؛ سفارش‌های کوچک‌تر ضرر می‌دهند.")
+
+    # ---- bundle price at the slider's profit target ------------------------------
+    st.subheader("قیمت باندل")
+    qty_raw = st.text_input(
+        "تعداد در باندل (چند عدد را با ویرگول بدهید، مثلاً 2, 8, 10)",
+        value=str(typical),
+        key="bf_bundle_qtys",
+    )
+    try:
+        bundle_qtys = parse_quantities(qty_raw)
+    except ValueError:
+        bundle_qtys = []
+        st.error("تعداد نامعتبر است. فقط عدد صحیح بین ۱ تا ۱۰۰۰ وارد کنید.")
+    if bundle_qtys:
+        bf_cfg = {**cfg, "profit_pct": profit_target}
+        brows = []
+        first = None
+        for q in bundle_qtys:
+            bq = calculate_bundle(base_price, bf_cfg, q, currency=currency)
+            if first is None:
+                first = bq
+            sb = profit_status(
+                bq.bundle.profit, bq.bundle.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct
+            )
+            brows.append(
+                {
+                    "تعداد": q,
+                    "قیمت کل باندل": f"{bq.bundle.sell_price:,.0f}",
+                    "قیمت هر عدد": f"{bq.unit_price_in_bundle:,.0f}",
+                    "تخفیف نسبت به قیمت تکی ٪": f"{bq.saving_pct:.1f}",
+                    "هزینه ارسال": f"{bq.bundle.shipping:,.0f}",
+                    "سود خالص باندل": f"{bq.bundle.profit:,.0f}",
+                    "سود ٪": f"{bq.bundle.actual_profit_pct:.1f}",
+                    "وضعیت": _STATUS_LABEL[sb],
+                }
+            )
+        assert first is not None
+        k1, k2 = st.columns(2)
+        with k1:
+            render_amount_card(
+                f"مبلغ کل باندل {first.quantity} عددی",
+                first.bundle.sell_price,
+                currency,
+                highlight=True,
+            )
+        with k2:
+            render_amount_card("قیمت هر عدد در باندل", first.unit_price_in_bundle, currency)
+        st.dataframe(brows, use_container_width=True, hide_index=True)
+        st.caption(
+            f"قیمت باندل با سود هدف اسلایدر ({profit_target:g}٪) حساب می‌شود. ارسال فقط یک‌بار برای کل سفارش گرفته می‌شود."
+        )
+        for row, q in zip(brows, bundle_qtys):
+            if row["وضعیت"] == "ضرر":
+                st.error(f"⛔ باندل {q} عددی در این سود ضرر می‌دهد.")
+            elif row["وضعیت"] == "سر‌به‌سر":
+                st.warning(f"⚠️ باندل {q} عددی سر‌به‌سر است.")
+
+    # ---- scenario table: how the price moves with the profit target --------------
+    st.subheader("سناریوهای سود")
+    rows = []
+    for pct in (15, 12, 10, 8, 6, 5, 4, 3, 2, 1, 0, -1, -2, -3, -5):
+        sc = calculate_price(base_price, {**cfg, "profit_pct": float(pct)}, currency=currency)
+        status = profit_status(sc.profit, sc.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+        rows.append(
+            {
+                "سود هدف ٪": pct,
+                "قیمت فروش": f"{sc.sell_price:,.0f}",
+                "سود هر عدد": f"{sc.profit:,.0f}",
+                "سود واقعی ٪": f"{sc.actual_profit_pct:.1f}",
+                "وضعیت": _STATUS_LABEL[status],
+            }
+        )
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+    st.caption("قیمت‌ها به مضرب شبکه قیمت (پیش‌فرض ۱٬۰۰۰ تومان) رو به بالا گرد می‌شوند، پس سود واقعی کمی بیشتر از هدف است. "
+               "سود هدف منفی یعنی عمداً زیر قیمت خرید (ضرر).")
+
+    # ---- profit by order quantity at the chosen price ----------------------------
+    st.subheader("سود در تعداد مختلف سفارش (در همین قیمت)")
+    quantities = sorted({1, 2, 3, 5, 10, typical})
+    qrows = []
+    for q in quantities:
+        rq = calculate_price(base_price * q, cfg, currency=currency, fixed_sell_price=result.sell_price * q)
+        sq = profit_status(rq.profit, rq.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+        qrows.append(
+            {
+                "تعداد در سفارش": q,
+                "هزینه ارسال": f"{rq.shipping:,.0f}",
+                "سود خالص سفارش": f"{rq.profit:,.0f}",
+                "سود هر عدد": f"{rq.profit / q:,.0f}",
+                "سود از قیمت خرید ٪": f"{rq.actual_profit_pct:.1f}",
+                "وضعیت": _STATUS_LABEL[sq],
+            }
+        )
+    st.dataframe(qrows, use_container_width=True, hide_index=True)
+
+
 def main() -> None:
     inject_rtl()
     store = get_store()
@@ -1031,13 +1294,21 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    tab1, tab2, tab4, tab3 = st.tabs(
-        ["ماشین‌حساب تکی", "پردازش دسته‌ای (Excel/CSV)", "تحلیل گزارش تسویه", "تنظیمات پلتفرم‌ها"]
+    tab1, tab2, tab5, tab4, tab3 = st.tabs(
+        [
+            "ماشین‌حساب تکی",
+            "پردازش دسته‌ای (Excel/CSV)",
+            "ستاپ بلک‌فرایدی",
+            "تحلیل گزارش تسویه",
+            "تنظیمات پلتفرم‌ها",
+        ]
     )
     with tab1:
         tab_calculator(store)
     with tab2:
         tab_batch(store)
+    with tab5:
+        tab_blackfriday(store)
     with tab4:
         tab_report(store)
     with tab3:

@@ -19,9 +19,11 @@ from services.calculator import (  # noqa: E402
     calculate_competitive_price,
     calculate_price,
     list_price_for_discount,
+    min_profitable_quantity,
+    profit_status,
 )
 from services.report import add_profit, compare_with_settings, parse_settlement_report  # noqa: E402
-from services.batch import process_dataframe  # noqa: E402
+from services.batch import parse_quantities, process_dataframe  # noqa: E402
 import pandas as pd  # noqa: E402
 
 SNAPP = {
@@ -223,6 +225,39 @@ def test_settlement_report_analysis():
     warns = compare_with_settings(rep, {"vat_pct": 9, "platform_fee_pct": 9, "infra_fee_pct": 0.6})
     assert any("مالیات واقعی" in w for w in warns)
     assert not compare_with_settings(rep, {**SNAPP, "vat_pct": 10})
+
+
+def test_black_friday_status_and_min_quantity():
+    cfg = {**SNAPP, "vat_pct": 10, "partner_discount_pct": 10}
+    base = 1_340_000
+    # zero-profit target -> break-even warning; below zero -> loss
+    z = calculate_price(base, {**cfg, "profit_pct": 0.0}, "toman")
+    assert profit_status(z.profit, z.actual_profit_pct, breakeven_band_pct=1.0, floor_pct=3.0) == "breakeven"
+    neg = calculate_price(base, {**cfg, "profit_pct": -3.0}, "toman")
+    assert neg.profit < 0
+    assert profit_status(neg.profit, neg.actual_profit_pct) == "loss"
+    ok = calculate_price(base, {**cfg, "profit_pct": 8.0}, "toman")
+    assert profit_status(ok.profit, ok.actual_profit_pct, floor_pct=3.0) == "ok"
+    low = calculate_price(base, {**cfg, "profit_pct": 2.0}, "toman")
+    assert profit_status(low.profit, low.actual_profit_pct, breakeven_band_pct=1.0, floor_pct=3.0) == "below_floor"
+    # a price that loses on single orders can still win in bulk (shipping hits the ceiling)
+    price = 1_449_000
+    assert min_profitable_quantity(base, cfg, price, "toman") == 3
+
+
+def test_parse_quantities_and_bundle_at_profit_target():
+    assert parse_quantities("10, 2 ۸،2") == [2, 8, 10]
+    for bad in ("", "abc", "0", "1.5"):
+        try:
+            parse_quantities(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    cfg = {**SNAPP, "vat_pct": 10, "partner_discount_pct": 10, "profit_pct": 4.0}
+    b = calculate_bundle(1_340_000, cfg, 10, "toman")
+    assert b.bundle.shipping == 190_000
+    assert b.bundle.actual_profit_pct >= 4.0
+    assert b.unit_price_in_bundle < b.single.sell_price  # bulk is cheaper per unit
 
 
 if __name__ == "__main__":
