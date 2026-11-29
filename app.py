@@ -29,6 +29,17 @@ from services.calculator import (
     min_profitable_quantity,
     profit_status,
 )
+from services.monthly import (
+    METRIC_LABELS,
+    PRODUCT_LABELS,
+    MonthReport,
+    build_month_report,
+    compare_daily,
+    compare_metrics,
+    compare_products,
+    monthly_to_xlsx,
+    parse_order_history,
+)
 from services.report import (
     BuyPriceStore,
     PRODUCT_COLUMNS,
@@ -1284,6 +1295,269 @@ def tab_blackfriday(store: SettingsStore) -> None:
     st.dataframe(qrows, use_container_width=True, hide_index=True)
 
 
+_MONTH_KEYS = [
+    "orders",
+    "units",
+    "sales",
+    "avg_order",
+    "cancelled_orders",
+    "cancel_rate",
+    "cost",
+    "gross_profit",
+    "marketing",
+    "commission",
+    "infra",
+    "shipping",
+    "payout",
+    "net_profit",
+]
+
+
+def _fmt_metric(label: str, value: float | None) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    return f"{value:,.1f}٪" if "٪" in label else f"{value:,.0f}"
+
+
+def _fmt_table(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if pd.api.types.is_numeric_dtype(out[col]):
+            out[col] = out[col].map(lambda v: "" if pd.isna(v) else f"{v:,.0f}")
+        if "٪" in str(col):
+            out[col] = df[col].map(lambda v: "" if pd.isna(v) else f"{v:,.1f}")
+    return out
+
+
+def _fmt_metric_compare(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if col == "شاخص" or col == "تغییر ٪":
+            continue
+        out[col] = [_fmt_metric(label, v) for label, v in zip(df["شاخص"], df[col])]
+    out["تغییر ٪"] = df["تغییر ٪"].map(lambda v: "" if pd.isna(v) else f"{v:+,.1f}٪")
+    return out
+
+
+def _month_inputs(prefix: str, title: str) -> tuple[bytes | None, str | None, bytes | None, float]:
+    st.markdown(f"**{title}**")
+    orders_file = st.file_uploader("تاریخچه سفارشات (xlsx)", type=["xlsx"], key=f"{prefix}_orders")
+    settle_file = st.file_uploader(
+        "گزارش تسویه همان ماه (اختیاری)", type=["xlsx"], key=f"{prefix}_settle"
+    )
+    marketing = st.number_input(
+        "هزینه مارکتینگ این ماه (تومان)",
+        min_value=0,
+        value=0,
+        step=100_000,
+        key=f"{prefix}_marketing",
+    )
+    if orders_file is None:
+        return None, None, None, float(marketing)
+    settle_bytes = settle_file.getvalue() if settle_file is not None else None
+    return orders_file.getvalue(), orders_file.name, settle_bytes, float(marketing)
+
+
+def _show_month_summary(rep: MonthReport) -> None:
+    keys = [k for k in _MONTH_KEYS if k in rep.metrics]
+    for row_start in range(0, len(keys), 4):
+        cols = st.columns(4)
+        for col, key in zip(cols, keys[row_start : row_start + 4]):
+            label = METRIC_LABELS[key]
+            col.metric(label, _fmt_metric(label, rep.metrics[key]))
+
+
+def _show_month_details(rep: MonthReport) -> None:
+    h = rep.history
+    st.markdown("#### محصولات پرفروش (بر اساس تعداد)")
+    top_units = rep.products.sort_values("units", ascending=False).head(10)
+    st.dataframe(
+        _fmt_table(top_units[["title", "units", "sales", "orders"]].rename(columns={"title": "کالا", "units": "تعداد فروش", "sales": "جمع فروش", "orders": "تعداد سفارش"})),
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.markdown("#### محصولات پرفروش (بر اساس مبلغ)")
+    top_sales = rep.products.sort_values("sales", ascending=False).head(10)
+    st.dataframe(
+        _fmt_table(top_sales[["title", "units", "sales", "orders"]].rename(columns={"title": "کالا", "units": "تعداد فروش", "sales": "جمع فروش", "orders": "تعداد سفارش"})),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.markdown("#### فروش روزانه")
+    daily = h.daily.rename(columns={"date": "تاریخ", "orders": "سفارش", "units": "تعداد", "sales": "فروش"})
+    st.bar_chart(daily.set_index("تاریخ")[["فروش"]])
+    with st.expander("جدول فروش روزانه"):
+        st.dataframe(_fmt_table(daily), use_container_width=True, hide_index=True)
+
+    st.markdown("#### نوع ارسال")
+    ship = h.shipping.rename(columns={"shipping_type": "نوع ارسال", "orders": "سفارش", "units": "تعداد", "sales": "فروش"})
+    st.dataframe(_fmt_table(ship), use_container_width=True, hide_index=True)
+
+    st.markdown("#### تفکیک مالی کالاها")
+    cols = {
+        "title": "کالا",
+        "units": "تعداد",
+        "sales": "جمع فروش",
+        "buy_price": "قیمت خرید هر عدد",
+        "cost": "خرج در رفته",
+        "gross_profit": "سود ناخالص",
+        "commission": "کمیسیون",
+        "infra": "زیرساخت",
+        "shipping": "ارسال",
+        "net": "خالص واریزی",
+        "marketing": "مارکتینگ",
+        "net_profit": "سود خالص واقعی",
+    }
+    table = rep.products[[c for c in cols if c in rep.products.columns]].rename(columns=cols)
+    st.dataframe(_fmt_table(table), use_container_width=True, hide_index=True)
+
+    missing = rep.products[rep.products["buy_price"].isna()]["title"].tolist()
+    if missing:
+        st.warning(
+            f"برای {len(missing)} کالا قیمت خرید ثبت نشده و در سود ناخالص و خالص لحاظ نمی‌شود: "
+            + "؛ ".join(missing[:10])
+            + (" ..." if len(missing) > 10 else "")
+        )
+
+
+def _show_comparison(a: MonthReport, b: MonthReport) -> None:
+    st.markdown("### مقایسه")
+    cm = compare_metrics(a, b)
+    st.dataframe(_fmt_metric_compare(cm), use_container_width=True, hide_index=True)
+
+    st.markdown("#### مقایسه روزانه فروش")
+    daily = compare_daily(a, b)
+    st.bar_chart(daily.set_index("روز")[[f"فروش {a.name}", f"فروش {b.name}"]])
+    st.dataframe(_fmt_table(daily), use_container_width=True, hide_index=True)
+
+    st.markdown("#### مقایسه کالاها")
+    prod = compare_products(a, b)
+    st.dataframe(_fmt_table(prod), use_container_width=True, hide_index=True)
+
+
+def tab_monthly(store: SettingsStore) -> None:
+    st.subheader("گزارش ماهانه فروش")
+    st.caption(
+        "فایل تاریخچه سفارشات ماه را آپلود کنید. قیمت خرید کالاها را دستی وارد کنید و در صورت داشتن، "
+        "گزارش تسویه همان ماه را هم بدهید تا کمیسیون، ارسال و واریزی واقعی هم محاسبه شود. "
+        "برای مقایسه، ماه دوم را هم آپلود کنید."
+    )
+
+    col_main, col_cmp = st.columns(2)
+    with col_main:
+        main_bytes, main_name, main_settle_bytes, main_marketing = _month_inputs("monthly_main", "ماه اصلی")
+    with col_cmp:
+        cmp_bytes, cmp_name, cmp_settle_bytes, cmp_marketing = _month_inputs("monthly_cmp", "ماه مقایسه (اختیاری)")
+
+    if main_bytes is None:
+        st.info("هنوز فایل تاریخچه سفارشات ماه اصلی آپلود نشده است.")
+        return
+
+    try:
+        main_hist = parse_order_history(main_bytes)
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"خواندن تاریخچه سفارشات ماه اصلی ممکن نشد: {exc}")
+        return
+
+    cmp_hist = None
+    if cmp_bytes is not None:
+        try:
+            cmp_hist = parse_order_history(cmp_bytes)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"خواندن تاریخچه سفارشات ماه مقایسه ممکن نشد: {exc}")
+            return
+
+    def _settlement(data: bytes | None, label: str):
+        if data is None:
+            return None
+        try:
+            return parse_settlement_report(data)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"خواندن گزارش تسویه {label} ممکن نشد: {exc}")
+            return False
+
+    main_settle = _settlement(main_settle_bytes, "ماه اصلی")
+    cmp_settle = _settlement(cmp_settle_bytes, "ماه مقایسه")
+    if main_settle is False or cmp_settle is False:
+        return
+    if cmp_hist is None:
+        cmp_settle = None
+
+    # ---- buy prices -----------------------------------------------------------
+    st.subheader("قیمت خرید کالاها")
+    st.caption("قیمت خرید هر عدد را وارد کنید (با دکمه ذخیره، برای ماه‌های بعد هم نگه داشته می‌شود).")
+    buy_store = BuyPriceStore()
+    saved = buy_store.all()
+    titles = list(main_hist.products["title"])
+    if cmp_hist is not None:
+        titles += [t for t in cmp_hist.products["title"] if t not in titles]
+    buy_label = "قیمت خرید هر عدد (تومان)"
+    editor_df = pd.DataFrame(
+        {
+            "کالا": titles,
+            buy_label: [saved.get(t) for t in titles],
+        }
+    ).astype({buy_label: "float64"})
+    edited = st.data_editor(
+        editor_df,
+        hide_index=True,
+        use_container_width=True,
+        disabled=["کالا"],
+        num_rows="fixed",
+        key=f"monthly_buy_editor_{main_name}_{cmp_name}_{len(titles)}",
+        column_config={buy_label: st.column_config.NumberColumn(min_value=0, step=1000, format="%d")},
+    )
+    if st.button("ذخیره قیمت‌های خرید", key="monthly_save_buy"):
+        buy_store.update(dict(zip(edited["کالا"], edited[buy_label])))
+        st.success("قیمت‌های خرید ذخیره شد.")
+    prices = {
+        title: float(value)
+        for title, value in zip(edited["کالا"], edited[buy_label])
+        if pd.notna(value) and float(value) > 0
+    }
+
+    # ---- reports --------------------------------------------------------------
+    main_rep = build_month_report(main_hist, prices, main_marketing, main_settle, name=main_hist.period or main_name)
+    st.header(f"گزارش {main_rep.name}")
+    _show_month_summary(main_rep)
+    _show_month_details(main_rep)
+
+    sheets = {
+        "خلاصه": pd.DataFrame(
+            [{"شاخص": METRIC_LABELS[k], "مقدار": main_rep.metrics[k]} for k in _MONTH_KEYS if k in main_rep.metrics]
+        ),
+        "محصولات": main_rep.products,
+        "روزانه": main_rep.history.daily,
+        "نوع ارسال": main_rep.history.shipping,
+    }
+
+    if cmp_hist is not None:
+        cmp_name_final = cmp_hist.period or cmp_name
+        if cmp_name_final == main_rep.name:
+            cmp_name_final = f"{cmp_name_final} (مقایسه)"
+        cmp_rep = build_month_report(cmp_hist, prices, cmp_marketing, cmp_settle, name=cmp_name_final)
+        st.divider()
+        st.header(f"گزارش {cmp_rep.name}")
+        _show_month_summary(cmp_rep)
+        _show_month_details(cmp_rep)
+        _show_comparison(main_rep, cmp_rep)
+        sheets.update(
+            {
+                "مقایسه شاخص‌ها": compare_metrics(main_rep, cmp_rep),
+                "مقایسه کالاها": compare_products(main_rep, cmp_rep),
+                "مقایسه روزانه": compare_daily(main_rep, cmp_rep),
+            }
+        )
+
+    st.download_button(
+        "دانلود گزارش (xlsx)",
+        data=monthly_to_xlsx(sheets),
+        file_name="monthly_sales_report.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
 def main() -> None:
     inject_rtl()
     store = get_store()
@@ -1294,13 +1568,14 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    tab1, tab2, tab5, tab4, tab3 = st.tabs(
+    tab1, tab2, tab5, tab4, tab3, tab6 = st.tabs(
         [
             "ماشین‌حساب تکی",
             "پردازش دسته‌ای (Excel/CSV)",
             "ستاپ بلک‌فرایدی",
             "تحلیل گزارش تسویه",
             "تنظیمات پلتفرم‌ها",
+            "گزارش ماهانه",
         ]
     )
     with tab1:
@@ -1313,6 +1588,8 @@ def main() -> None:
         tab_report(store)
     with tab3:
         tab_settings(store)
+    with tab6:
+        tab_monthly(store)
 
 
 if __name__ == "__main__":
