@@ -260,6 +260,40 @@ def test_parse_quantities_and_bundle_at_profit_target():
     assert b.unit_price_in_bundle < b.single.sell_price  # bulk is cheaper per unit
 
 
+def _fake_order_history() -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "تاریخچه سفارشات"
+    ws.append(["تاریخچه فروش از : 1405-08-01"])
+    ws.append(["نام محصول", "شماره سفارش", "تاریخ سفارش", "تاریخ تحویل", "تاریخ خروج از انبار", "تاریخ تعهد تحویل",
+               "وضعیت", "نوع ارسال", "تعداد باقیمانده (مبنای محاسبه)", "تعداد لغو شده", "تعداد مرجوع شده", "قیمت نهایی"])
+    ws.append(["کالای الف", 1, "1405/08/30 23:00:00", "1405/09/04 12:00:00", "1405/09/02 09:00:00", "1405-09-02",
+               "تحویل شده", "ارسال به انبار", 1, 0, 0, 500_000])
+    ws.append(["کالای الف", 2, "1405/08/10 10:00:00", "1405/08/12 12:00:00", "1405/08/11 09:00:00", "1405-08-12",
+               "تحویل شده", "اکسپرس", 2, 0, 0, 1_000_000])
+    ws.append(["کالای ب", 3, "1405/08/11 10:00:00", "", "1405/08/13 09:00:00", "1405-08-13",
+               "لغو شده", "ارسال به انبار", 1, 1, 0, 300_000])
+    ws.append(["کالای ب", 4, "1405/08/12 10:00:00", "1405/08/14 12:00:00", "1405/08/14 09:00:00", "1405-08-14",
+               "مرجوع شده", "اکسپرس", 1, 0, 1, 0])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_month_split_by_basis_date():
+    from services.monthly import build_month_report, order_history, parse_order_file
+
+    f = parse_order_file(_fake_order_history())
+    assert f.months == ("1405-08", "1405-09") and f.default_month == "1405-08"
+    aug = order_history(f, "1405-08")
+    assert aug.lines["order"].tolist() == ["2"]
+    assert aug.total_orders == 3 and aug.cancelled_orders == 2
+    sep = order_history(f, "1405-09")
+    assert sep.lines["order"].tolist() == ["1"] and sep.lines["units"].sum() == 1
+    rep = build_month_report(aug, {"کالای الف": 300_000})
+    assert rep.metrics["sales"] == 1_000_000 and rep.metrics["cost"] == 600_000
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

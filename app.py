@@ -38,7 +38,8 @@ from services.monthly import (
     compare_metrics,
     compare_products,
     monthly_to_xlsx,
-    parse_order_history,
+    parse_order_file,
+    order_history,
 )
 from services.report import (
     BuyPriceStore,
@@ -1339,9 +1340,22 @@ def _fmt_metric_compare(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _month_inputs(prefix: str, title: str) -> tuple[bytes | None, str | None, bytes | None, float]:
+def _month_inputs(prefix: str, title: str):
     st.markdown(f"**{title}**")
     orders_file = st.file_uploader("تاریخچه سفارشات (xlsx)", type=["xlsx"], key=f"{prefix}_orders")
+    if orders_file is None:
+        return None, None, None, None, 0.0
+    try:
+        order_file = parse_order_file(orders_file.getvalue())
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"خواندن تاریخچه سفارشات {title} ممکن نشد: {exc}")
+        return None, None, None, None, 0.0
+    month = st.selectbox(
+        "ماه تسویه (بر اساس تاریخ تعهد تحویل)",
+        options=list(order_file.months),
+        index=list(order_file.months).index(order_file.default_month),
+        key=f"{prefix}_month",
+    )
     settle_file = st.file_uploader(
         "گزارش تسویه همان ماه (اختیاری)", type=["xlsx"], key=f"{prefix}_settle"
     )
@@ -1352,10 +1366,8 @@ def _month_inputs(prefix: str, title: str) -> tuple[bytes | None, str | None, by
         step=100_000,
         key=f"{prefix}_marketing",
     )
-    if orders_file is None:
-        return None, None, None, float(marketing)
     settle_bytes = settle_file.getvalue() if settle_file is not None else None
-    return orders_file.getvalue(), orders_file.name, settle_bytes, float(marketing)
+    return order_file, month, orders_file.name, settle_bytes, float(marketing)
 
 
 def _show_month_summary(rep: MonthReport) -> None:
@@ -1446,27 +1458,13 @@ def tab_monthly(store: SettingsStore) -> None:
 
     col_main, col_cmp = st.columns(2)
     with col_main:
-        main_bytes, main_name, main_settle_bytes, main_marketing = _month_inputs("monthly_main", "ماه اصلی")
+        main_file, main_month, main_name, main_settle_bytes, main_marketing = _month_inputs("monthly_main", "ماه اصلی")
     with col_cmp:
-        cmp_bytes, cmp_name, cmp_settle_bytes, cmp_marketing = _month_inputs("monthly_cmp", "ماه مقایسه (اختیاری)")
+        cmp_file, cmp_month, cmp_name, cmp_settle_bytes, cmp_marketing = _month_inputs("monthly_cmp", "ماه مقایسه (اختیاری)")
 
-    if main_bytes is None:
+    if main_file is None:
         st.info("هنوز فایل تاریخچه سفارشات ماه اصلی آپلود نشده است.")
         return
-
-    try:
-        main_hist = parse_order_history(main_bytes)
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"خواندن تاریخچه سفارشات ماه اصلی ممکن نشد: {exc}")
-        return
-
-    cmp_hist = None
-    if cmp_bytes is not None:
-        try:
-            cmp_hist = parse_order_history(cmp_bytes)
-        except Exception as exc:  # noqa: BLE001
-            st.error(f"خواندن تاریخچه سفارشات ماه مقایسه ممکن نشد: {exc}")
-            return
 
     def _settlement(data: bytes | None, label: str):
         if data is None:
@@ -1481,8 +1479,14 @@ def tab_monthly(store: SettingsStore) -> None:
     cmp_settle = _settlement(cmp_settle_bytes, "ماه مقایسه")
     if main_settle is False or cmp_settle is False:
         return
-    if cmp_hist is None:
+    main_hist = order_history(main_file, main_month, set(main_settle.lines["order"]) if main_settle else None)
+
+    cmp_hist = None
+    if cmp_file is not None:
+        cmp_hist = order_history(cmp_file, cmp_month, set(cmp_settle.lines["order"]) if cmp_settle else None)
+    else:
         cmp_settle = None
+
 
     # ---- buy prices -----------------------------------------------------------
     st.subheader("قیمت خرید کالاها")

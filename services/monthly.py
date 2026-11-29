@@ -1,11 +1,18 @@
 """
 Monthly sales report built from the Snappshop order history export (تاریخچه سفارشات).
 
-Sales and units per product come from the order file. Costs come from the buy
-prices you enter (خرج در رفته = قیمت خرید × تعداد فروش). If the settlement report
-of the same month is given, real commission, infra fee, shipping and payout are
-added. Marketing cost is an input (0 by default) and is spread over products by
-sales share.
+A month is defined the same way Snappshop's settlement report does it, by the
+calculation basis date (تاریخ مبنای محاسبه):
+  * express shipping (اکسپرس) and seller shipping: delivery date (تاریخ تحویل)
+  * normal / fast shipping to the warehouse: warehouse exit date (تاریخ خروج از انبار)
+Cancelled and returned orders are excluded. Orders without a basis date yet, or
+whose basis falls in another month, are not part of the month and are listed separately.
+
+Sales and units per product come from the orders of the month. Costs come from the
+buy prices you enter (خرج در رفته = قیمت خرید × تعداد فروش). If the settlement report
+is given, only orders that appear in it are kept, so sales and payout cover the same
+orders, and real commission, infra fee, shipping and payout are added.
+Marketing cost is an input (0 by default) and is spread over products by sales share.
 
 All amounts are in toman.
 """
@@ -23,14 +30,20 @@ from services.report import SettlementReport, _num, _order_str
 
 SHEET_ORDERS = "تاریخچه سفارشات"
 STATUS_CANCELLED = "لغو شده"
+STATUS_RETURNED = "مرجوع شده"
+SHIPPING_BY_DELIVERY = ("اکسپرس", "ارسال توسط فروشنده")
+NO_BASIS = "بدون تاریخ مبنا"
 REQUIRED_ORDER_COLUMNS = (
     "نام محصول",
     "شماره سفارش",
     "تاریخ سفارش",
+    "تاریخ تحویل",
+    "تاریخ خروج از انبار",
     "وضعیت",
     "نوع ارسال",
     "تعداد باقیمانده (مبنای محاسبه)",
     "تعداد لغو شده",
+    "تعداد مرجوع شده",
     "قیمت نهایی",
 )
 
@@ -40,8 +53,8 @@ METRIC_LABELS = {
     "sales": "جمع فروش",
     "avg_order": "میانگین مبلغ هر سفارش",
     "units_per_order": "میانگین عدد در هر سفارش",
-    "cancelled_orders": "سفارش لغو شده",
-    "cancel_rate": "نرخ لغو ٪",
+    "cancelled_orders": "سفارش لغو یا مرجوع شده",
+    "cancel_rate": "نرخ لغو و مرجوعی ٪",
     "cost": "خرج در رفته (قیمت خرید)",
     "cost_coverage": "پوشش قیمت خرید ٪ از فروش",
     "gross_profit": "سود ناخالص (فروش − خرید)",
@@ -73,10 +86,19 @@ PRODUCT_LABELS = {
 
 
 @dataclass(frozen=True)
+class OrderFile:
+    rows: pd.DataFrame  # every row of the export: order, month, is_excluded, cancelled_units
+    lines: pd.DataFrame  # sold lines (cancelled and returned excluded) with basis_date and basis_month
+    months: tuple[str, ...]  # basis months that have sold lines, sorted
+    default_month: str
+    summary: pd.DataFrame  # sold lines per basis month, including the ones outside the months
+
+
+@dataclass(frozen=True)
 class OrderHistory:
     period: str
-    lines: pd.DataFrame  # one row per sold line, cancelled orders excluded
-    total_orders: int  # all orders in the file, including cancelled
+    lines: pd.DataFrame  # one row per sold line of the month
+    total_orders: int  # all orders of the month, including cancelled and returned
     cancelled_orders: int
     cancelled_units: float
     daily: pd.DataFrame
@@ -112,16 +134,41 @@ def _read_orders(file_bytes: bytes) -> pd.DataFrame:
     return df.dropna(how="all").reset_index(drop=True)
 
 
-def parse_order_history(file_bytes: bytes) -> OrderHistory:
+def _iso_dates(series: pd.Series) -> pd.Series:
+    text = series.astype(str).str.strip().str.replace("/", "-", regex=False).str[:10]
+    return text.where(text.str.match(r"^\d{4}-\d{2}-\d{2}$"), "")
+
+
+def _basis_dates(df: pd.DataFrame) -> pd.Series:
+    delivered = _iso_dates(df["تاریخ تحویل"])
+    left_warehouse = _iso_dates(df["تاریخ خروج از انبار"])
+    shipping = df["نوع ارسال"].astype(str).str.strip()
+    return delivered.where(shipping.isin(SHIPPING_BY_DELIVERY), left_warehouse)
+
+
+def parse_order_file(file_bytes: bytes) -> OrderFile:
     df = _read_orders(file_bytes)
     status = df["وضعیت"].astype(str).str.strip()
-    cancelled = df[status == STATUS_CANCELLED]
-    sold = df[status != STATUS_CANCELLED]
+    returned = _num(df["تعداد مرجوع شده"]) > 0
+    is_cancelled = status == STATUS_CANCELLED
+    is_excluded = is_cancelled | returned | (status == STATUS_RETURNED)
+    basis = _basis_dates(df)
+    commit = _iso_dates(df["تاریخ سفارش"])
+
+    sold = df[~is_excluded]
+    rows = pd.DataFrame(
+        {
+            "order": df["شماره سفارش"].map(_order_str),
+            "month": basis.str[:7].where(~is_excluded & (basis != ""), commit.str[:7]),
+            "is_excluded": is_excluded.to_numpy(),
+            "cancelled_units": _num(df["تعداد لغو شده"]),
+        }
+    ).reset_index(drop=True)
 
     lines = pd.DataFrame(
         {
             "order": sold["شماره سفارش"].map(_order_str),
-            "date": sold["تاریخ سفارش"].astype(str).str[:10],
+            "basis_date": basis.loc[sold.index],
             "title": sold["نام محصول"].astype(str).str.strip(),
             "category": sold.get("دسته بندی", pd.Series("", index=sold.index)).astype(str).str.strip(),
             "shipping_type": sold["نوع ارسال"].astype(str).str.strip(),
@@ -129,11 +176,41 @@ def parse_order_history(file_bytes: bytes) -> OrderHistory:
             "sales": _num(sold["قیمت نهایی"]),
         }
     ).reset_index(drop=True)
+    if lines.empty:
+        raise ValueError("در این فایل هیچ سفارش فروخته‌شده‌ای پیدا نشد.")
+    lines["basis_month"] = lines["basis_date"].str[:7].where(lines["basis_date"] != "", NO_BASIS)
 
-    daily = (
-        lines.groupby("date")
+    summary = (
+        lines.groupby("basis_month")
         .agg(orders=("order", "nunique"), units=("units", "sum"), sales=("sales", "sum"))
         .reset_index()
+        .rename(columns={"basis_month": "ماه مبنای محاسبه"})
+    )
+    months_lines = lines[lines["basis_month"] != NO_BASIS]
+    months = tuple(sorted(months_lines["basis_month"].unique()))
+    counts = months_lines["basis_month"].value_counts()
+    default_month = min(counts.index, key=lambda m: (-counts[m], m))
+    return OrderFile(
+        rows=rows,
+        lines=lines,
+        months=months,
+        default_month=default_month,
+        summary=summary,
+    )
+
+
+def order_history(file: OrderFile, month: str, keep_orders: set[str] | None = None) -> OrderHistory:
+    lines = file.lines[file.lines["basis_month"] == month]
+    rows = file.rows[file.rows["month"] == month]
+    if keep_orders is not None:
+        lines = lines[lines["order"].isin(keep_orders)]
+    lines = lines.reset_index(drop=True)
+
+    daily = (
+        lines.groupby("basis_date")
+        .agg(orders=("order", "nunique"), units=("units", "sum"), sales=("sales", "sum"))
+        .reset_index()
+        .rename(columns={"basis_date": "date"})
         .sort_values("date")
         .reset_index(drop=True)
     )
@@ -157,13 +234,13 @@ def parse_order_history(file_bytes: bytes) -> OrderHistory:
         .reset_index(drop=True)
     )
 
-    period = f"{lines['date'].min()} تا {lines['date'].max()}" if not lines.empty else ""
+    period = f"{lines['basis_date'].min()} تا {lines['basis_date'].max()}" if not lines.empty else month
     return OrderHistory(
-        period=period,
+        period=month,
         lines=lines,
-        total_orders=int(df["شماره سفارش"].map(_order_str).nunique()),
-        cancelled_orders=int(cancelled["شماره سفارش"].map(_order_str).nunique()),
-        cancelled_units=float(_num(df["تعداد لغو شده"]).sum()),
+        total_orders=int(rows["order"].nunique()),
+        cancelled_orders=int(rows.loc[rows["is_excluded"], "order"].nunique()),
+        cancelled_units=float(rows["cancelled_units"].sum()),
         daily=daily,
         products=products,
         shipping=shipping,
@@ -187,7 +264,7 @@ def build_month_report(
 
     metrics: dict[str, float] = {}
     if settlement is not None:
-        s = settlement.products[["title", "commission", "infra", "shipping", "net"]]
+        s = settlement.lines.groupby("title", as_index=False)[["commission", "infra", "shipping", "net"]].sum()
         products = products.merge(s, on="title", how="left")
     else:
         for col in ("commission", "infra", "shipping", "net"):
