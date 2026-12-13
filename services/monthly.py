@@ -61,7 +61,9 @@ METRIC_LABELS = {
     "marketing": "هزینه مارکتینگ",
     "commission": "کمیسیون",
     "infra": "زیرساخت",
-    "shipping": "ارسال",
+    "shipping": "ارسال (انبار و اکسپرس)",
+    "penalty": "جریمه سفارش",
+    "other": "سایر (به نفع شما)",
     "payout": "خالص واریزی (تسویه)",
     "net_profit": "سود خالص واقعی",
 }
@@ -264,7 +266,15 @@ def build_month_report(
 
     metrics: dict[str, float] = {}
     if settlement is not None:
-        s = settlement.lines.groupby("title", as_index=False)[["commission", "infra", "shipping", "net"]].sum()
+        lines = history.lines.copy()
+        order_sales = lines.groupby("order")["sales"].transform("sum")
+        share = (lines["sales"] / order_sales.where(order_sales > 0, 1.0)).where(order_sales > 0, 0.0)
+        so = settlement.orders.set_index("order")
+        for col in ("commission", "infra", "shipping"):
+            lines[col] = lines["order"].map(so[col]).fillna(0.0) * share
+        lines["net"] = lines["sales"] - lines["commission"] - lines["infra"] - lines["shipping"]
+        s = lines.groupby("title", as_index=False)[["commission", "infra", "shipping", "net"]].sum()
+        products = products.drop(columns=["commission", "infra", "shipping", "net"], errors="ignore")
         products = products.merge(s, on="title", how="left")
     else:
         for col in ("commission", "infra", "shipping", "net"):
@@ -290,13 +300,18 @@ def build_month_report(
         }
     )
     if settlement is not None:
+        other = settlement.totals.get("other", 0.0)
+        penalty = settlement.totals.get("penalty", 0.0)
+        net_sum = float(products["net"].sum()) - penalty
         metrics.update(
             {
                 "commission": float(products["commission"].sum()),
                 "infra": float(products["infra"].sum()),
                 "shipping": float(products["shipping"].sum()),
-                "payout": float(products["net"].sum()),
-                "net_profit": float(products["net_profit"].sum()),
+                "penalty": float(penalty),
+                "other": float(other),
+                "payout": net_sum + float(other),
+                "net_profit": net_sum + float(other) - float(products["cost"].sum()) - float(marketing_cost),
             }
         )
 

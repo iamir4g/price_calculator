@@ -2,12 +2,12 @@
   "active_platform_id": "snappshop",
   "platforms": [
     {
-      "platform_fee_pct": 9.0,
-      "infra_fee_pct": 0.6,
+      "platform_fee_pct": 10.0,
+      "infra_fee_pct": 0.7,
       "vat_pct": 10.0,
       "vat_on_infra": true,
       "profit_pct": 11.0,
-      "partner_discount_pct": 7.0,
+      "partner_discount_pct": 5.0,
       "site_markup_pct": 10.0,
       "shipping_pct": 7.0,
       "shipping_floor_toman": 30000.0,

@@ -67,6 +67,7 @@ class PriceBreakdown:
     # --- own website -------------------------------------------------------
     site_markup_pct: float
     site_price: float
+    margin_pct: float = 0.0  # actual profit relative to selling price
 
     @property
     def total_cost(self) -> float:
@@ -193,12 +194,15 @@ def calculate_price(
     currency: Currency | None = None,
     *,
     fixed_sell_price: float | None = None,
+    basis: Literal["markup", "margin"] = "markup",
 ) -> PriceBreakdown:
     """
     Calculate the selling price and full breakdown for a product.
 
     If ``fixed_sell_price`` is given, nothing is solved: the breakdown (fees,
     shipping, net, actual profit) is computed AT that selling price.
+    ``basis="markup"`` targets profit as % of buy price; ``basis="margin"`` targets
+    profit as % of selling price.
 
     Parameters
     ----------
@@ -240,7 +244,11 @@ def calculate_price(
     k = 1.0 - fee_rate * (1.0 + vat_rate) - infra_rate * (1.0 + (vat_rate if vat_on_infra else 0.0))
 
     if fixed_sell_price is None:
-        raw_price = solve_sell_price(target_net, k, ship_rate, floor, ceiling)
+        if basis == "margin":
+            # net = p*k - shipping(p) and profit = m*p  =>  p*(k - m) - shipping(p) = buy
+            raw_price = solve_sell_price(effective_base, k - profit_pct / 100.0, ship_rate, floor, ceiling)
+        else:
+            raw_price = solve_sell_price(target_net, k, ship_rate, floor, ceiling)
         sell_price = _round_up(raw_price, _from_toman(rounding_toman, cur))
     else:
         sell_price = float(fixed_sell_price)
@@ -262,6 +270,9 @@ def calculate_price(
     net_received = sell_price - platform_fee - infra_fee - vat_amount - shipping
     profit = net_received - effective_base
     actual_profit_pct = (profit / effective_base * 100.0) if effective_base > 0 else 0.0
+    margin_pct = (profit / sell_price * 100.0) if sell_price > 0 else 0.0
+    if basis == "margin":
+        target_net = effective_base + sell_price * profit_pct / 100.0
 
     site_price = effective_base * (1.0 + site_markup_pct / 100.0)
 
@@ -288,6 +299,7 @@ def calculate_price(
         actual_profit_pct=actual_profit_pct,
         site_markup_pct=site_markup_pct,
         site_price=site_price,
+        margin_pct=margin_pct,
     )
 
 

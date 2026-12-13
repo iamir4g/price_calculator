@@ -294,6 +294,14 @@ def test_month_split_by_basis_date():
     assert rep.metrics["sales"] == 1_000_000 and rep.metrics["cost"] == 600_000
 
 
+def test_margin_basis_hits_target_margin():
+    cfg = {**SNAPP, "vat_pct": 10, "partner_discount_pct": 10, "profit_pct": 10.0}
+    mk = calculate_price(1_340_000, cfg, "toman")
+    mg = calculate_price(1_340_000, cfg, "toman", basis="margin")
+    assert mg.sell_price > mk.sell_price
+    assert abs(mg.margin_pct - 10.0) < 0.1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

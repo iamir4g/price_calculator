@@ -1,0 +1,12 @@
+{
+  "active_shop_id": "tolou-laleh-zar",
+  "shops": [
+    {
+      "id": "tolou-laleh-zar",
+      "name": "طلوع لاله زار",
+      "brand": "Pars Shoa Toos",
+      "partner_discount_pct": 7.0,
+      "active_channel": "snappshop"
+    }
+  ]
+}

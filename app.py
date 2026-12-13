@@ -7,6 +7,10 @@ Run locally:
 
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
+
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -18,7 +22,18 @@ from services.batch import (
     read_upload,
     to_xlsx_bytes,
 )
+from services.catalog import (
+    best_site_price,
+    channel_settings,
+    load_category_names,
+    load_category_rates,
+    save_category_rates,
+    site_quotes,
+    snappshop_quote,
+)
+from services.channels import ChannelConfig, ChannelsStore, PaymentMethodConfig
 from services.calculator import (
+    PriceBreakdown,
     Currency,
     calculate_bundle,
     calculate_competitive_price,
@@ -41,6 +56,8 @@ from services.monthly import (
     parse_order_file,
     order_history,
 )
+from services.pricelist import parse_pricelist
+from services.products import Product, ProductsStore
 from services.report import (
     BuyPriceStore,
     PRODUCT_COLUMNS,
@@ -51,6 +68,8 @@ from services.report import (
     parse_settlement_report,
 )
 from services.settings import SettingsStore
+from services.shops import ShopsStore
+from services.site_pricing import evaluate_method
 
 st.set_page_config(
     page_title="ماشین‌حساب قیمت محصول",
@@ -164,6 +183,12 @@ div[data-testid="stMetric"] {
     margin-top: -0.5rem;
     margin-bottom: 1.5rem;
 }
+
+.muted-note {
+    color: #94a3b8;
+    font-size: 0.78rem;
+    margin: -0.4rem 0 0.8rem 0.2rem;
+}
 </style>
 """
 
@@ -187,6 +212,12 @@ def get_store() -> SettingsStore:
     if "settings_store" not in st.session_state:
         st.session_state.settings_store = SettingsStore()
     return st.session_state.settings_store
+
+
+def get_shops_store() -> ShopsStore:
+    if "shops_store" not in st.session_state:
+        st.session_state.shops_store = ShopsStore()
+    return st.session_state.shops_store
 
 
 def platform_options(store: SettingsStore) -> dict[str, str]:
@@ -253,6 +284,23 @@ def render_text_card(label: str, text: str, *, highlight: bool = False) -> None:
             <div class="value">{text}</div>
         </div>
         """,
+        unsafe_allow_html=True,
+    )
+
+
+def _basis_note(markup: PriceBreakdown, margin: PriceBreakdown, currency: Currency) -> str:
+    cost = format_amount(markup.effective_base, currency)
+    return (
+        f"خرج در رفته: {cost} · "
+        f"مارک‌آپ: سود {format_amount(markup.profit, currency)} · {markup.actual_profit_pct:.1f}٪ · "
+        f"مارجین: سود {format_amount(margin.profit, currency)} · {margin.margin_pct:.1f}٪"
+    )
+
+
+def render_muted_note(text: str) -> None:
+    """Render a small, muted note below cards."""
+    st.markdown(
+        f'<div class="muted-note">{text}</div>',
         unsafe_allow_html=True,
     )
 
@@ -327,6 +375,7 @@ def tab_calculator(store: SettingsStore) -> None:
 
     try:
         result = calculate_price(base_price, calc_settings, currency=currency)
+        margin_result = calculate_price(base_price, calc_settings, currency=currency, basis="margin")
     except ValueError as exc:
         st.error(str(exc))
         return
@@ -362,11 +411,18 @@ def tab_calculator(store: SettingsStore) -> None:
 
     with right:
         render_amount_card(
-            "قیمت فروش در پلتفرم",
+            "قیمت فروش در پلتفرم (مبنای مارک‌آپ)",
             result.sell_price,
             currency,
             highlight=True,
         )
+        render_amount_card(
+            "قیمت فروش در پلتفرم (مبنای مارجین)",
+            margin_result.sell_price,
+            currency,
+            highlight=True,
+        )
+        render_muted_note(_basis_note(result, margin_result, currency))
         render_amount_card(
             f"کمیسیون پلتفرم ({result.platform_fee_pct:g}٪ از قیمت فروش)",
             result.platform_fee,
@@ -1309,6 +1365,8 @@ _MONTH_KEYS = [
     "commission",
     "infra",
     "shipping",
+    "penalty",
+    "other",
     "payout",
     "net_profit",
 ]
@@ -1379,6 +1437,22 @@ def _show_month_summary(rep: MonthReport) -> None:
             col.metric(label, _fmt_metric(label, rep.metrics[key]))
 
 
+def _sales_bar_chart(df: pd.DataFrame, x: str, values: list[str]) -> alt.Chart:
+    long = df[[x, *values]].melt(id_vars=x, var_name="سری", value_name="مقدار")
+    return (
+        alt.Chart(long)
+        .mark_bar()
+        .encode(
+            x=alt.X(f"{x}:N", title=None, sort=None),
+            y=alt.Y("مقدار:Q", title="فروش (تومان)", axis=alt.Axis(format=",.0f")),
+            color=alt.Color("سری:N", title=None) if len(values) > 1 else alt.value("#4C78A8"),
+            xOffset="سری:N",
+            tooltip=[alt.Tooltip(f"{x}:N"), alt.Tooltip("سری:N"), alt.Tooltip("مقدار:Q", format=",.0f")],
+        )
+        .properties(height=300)
+    )
+
+
 def _show_month_details(rep: MonthReport) -> None:
     h = rep.history
     st.markdown("#### محصولات پرفروش (بر اساس تعداد)")
@@ -1398,7 +1472,7 @@ def _show_month_details(rep: MonthReport) -> None:
 
     st.markdown("#### فروش روزانه")
     daily = h.daily.rename(columns={"date": "تاریخ", "orders": "سفارش", "units": "تعداد", "sales": "فروش"})
-    st.bar_chart(daily.set_index("تاریخ")[["فروش"]])
+    st.altair_chart(_sales_bar_chart(daily, "تاریخ", ["فروش"]), use_container_width=True)
     with st.expander("جدول فروش روزانه"):
         st.dataframe(_fmt_table(daily), use_container_width=True, hide_index=True)
 
@@ -1440,7 +1514,9 @@ def _show_comparison(a: MonthReport, b: MonthReport) -> None:
 
     st.markdown("#### مقایسه روزانه فروش")
     daily = compare_daily(a, b)
-    st.bar_chart(daily.set_index("روز")[[f"فروش {a.name}", f"فروش {b.name}"]])
+    st.altair_chart(
+        _sales_bar_chart(daily, "روز", [f"فروش {a.name}", f"فروش {b.name}"]), use_container_width=True
+    )
     st.dataframe(_fmt_table(daily), use_container_width=True, hide_index=True)
 
     st.markdown("#### مقایسه کالاها")
@@ -1562,9 +1638,911 @@ def tab_monthly(store: SettingsStore) -> None:
     )
 
 
+PRODUCT_STATUS_LABELS = {
+    "available": "آماده",
+    "coming_soon": "به‌زودی",
+    "unknown": "بدون قیمت",
+    "inactive": "غیرفعال",
+}
+
+CATALOG_COLUMNS = [
+    "کد",
+    "نام",
+    "رنگ",
+    "دسته",
+    "قیمت لیست",
+    "قیمت خرید",
+    "اسنپ‌شاپ",
+    "دیجی‌کالا",
+    "سایت",
+    "وضعیت",
+]
+
+
+def _norm_query(text: str) -> str:
+    """Normalize Persian text for forgiving search (ی/ک, ZWNJ, spaces)."""
+    return (
+        str(text or "")
+        .lower()
+        .replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace("\u200c", "")
+        .replace(" ", "")
+        .replace("\u00a0", "")
+    )
+
+
+def _money(value: float | None) -> str:
+    if value is None or value <= 0:
+        return "—"
+    return f"{value:,.0f}"
+
+
+def _channel_price_text(price: float | None, status: str) -> str:
+    if price and price > 0:
+        return _money(price)
+    if status == "not_configured":
+        return "تنظیم نشده"
+    if status == "no_rate":
+        return "نرخ ندارد"
+    if status == "no_methods":
+        return "روش پرداخت ندارد"
+    return "—"
+
+
+def _shop_context(shops_store: ShopsStore):
+    shop = shops_store.get_active_shop()
+    if shop is None:
+        raise ValueError("هیچ فروشگاهی تعریف نشده است.")
+    data_dir = shops_store.shop_data_path(shop.id)
+    products_store = ProductsStore(data_dir / "products.csv")
+    channels_store = ChannelsStore(data_dir)
+    rates_path = data_dir / "category_rates.json"
+    rates = load_category_rates(rates_path) if rates_path.exists() else {}
+    names = load_category_names(rates_path) if rates_path.exists() else {}
+    channels = {c.id: c.to_dict() for c in channels_store.list_channels()}
+    return shop, products_store, channels_store, rates_path, rates, names, channels
+
+
+def _catalog_table(
+    products: list[Product],
+    channels: dict[str, dict],
+    rates: dict[str, dict[str, dict[str, float]]],
+    names: dict[str, str],
+) -> pd.DataFrame:
+    rows = []
+    for product in products:
+        snap = snappshop_quote(product, channels["snappshop"], rates)
+        digi = snappshop_quote(product, channels["digikala"], rates)
+        site = best_site_price(product, channels["site"])
+        rows.append(
+            {
+                "کد": product.code or "—",
+                "نام": product.title,
+                "رنگ": product.color or "—",
+                "دسته": names.get(product.category, product.category),
+                "قیمت لیست": _money(product.list_price),
+                "قیمت خرید": _money(product.buy_price) if product.list_price else "—",
+                "اسنپ‌شاپ": _money(product.final_price_snappshop)
+                if product.final_price_snappshop
+                else _channel_price_text(snap.price, snap.status),
+                "دیجی‌کالا": _money(product.final_price_digikala)
+                if product.final_price_digikala
+                else _channel_price_text(digi.price, digi.status),
+                "سایت": _money(product.final_price_site)
+                if product.final_price_site
+                else _channel_price_text(site.price, site.status),
+                "وضعیت": PRODUCT_STATUS_LABELS.get(product.status, product.status),
+            }
+        )
+    return pd.DataFrame(rows, columns=CATALOG_COLUMNS)
+
+
+def _method_frame(quote) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "روش پرداخت": method.method_name,
+                "کارمزد مؤثر": f"{method.commission_pct * (1 + method.vat_pct / 100):.1f}٪",
+                "سود": _money(method.profit),
+                "سود از خرید": f"{method.profit_pct_of_buy:.1f}٪",
+            }
+            for method in quote.methods
+        ]
+    )
+
+
+def _snap_frame(breakdown: PriceBreakdown, margin: PriceBreakdown | None) -> pd.DataFrame:
+    rows = [
+        ("قیمت لیست", breakdown.base_price),
+        (f"تخفیف خرید ({breakdown.partner_discount_pct:g}٪)", -breakdown.partner_discount_amount),
+        ("قیمت خرید", breakdown.effective_base),
+        (f"کمیسیون ({breakdown.platform_fee_pct:g}٪)", -breakdown.platform_fee),
+        (f"زیرساخت ({breakdown.infra_fee_pct:g}٪)", -breakdown.infra_fee),
+        (f"مالیات ({breakdown.vat_pct:g}٪)", -breakdown.vat_amount),
+        (f"ارسال ({breakdown.shipping_badge})", -breakdown.shipping),
+        ("خالص دریافتی", breakdown.net_received),
+        ("سود خالص", breakdown.profit),
+        ("قیمت فروش (مارک‌آپ)", breakdown.sell_price),
+    ]
+    if margin is not None:
+        rows.append(("قیمت فروش (مارجین)", margin.sell_price))
+    return pd.DataFrame(rows, columns=["شرح", "مبلغ (تومان)"])
+
+
+def _manual_price_warnings(
+    product: Product,
+    channels: dict[str, dict],
+    rates: dict[str, dict[str, dict[str, float]]],
+) -> list[str]:
+    warnings: list[str] = []
+
+    snap_channel = channels["snappshop"]
+    if product.final_price_snappshop > 0:
+        settings = channel_settings(
+            snap_channel, rates, product.category, product.buy_price_pct_off
+        )
+        if settings is not None:
+            breakdown = calculate_price(
+                product.list_price,
+                settings,
+                currency="toman",
+                fixed_sell_price=product.final_price_snappshop,
+            )
+            floor_pct = float(snap_channel.get("floor_profit_pct", 3.0))
+            if breakdown.actual_profit_pct < floor_pct:
+                warnings.append(
+                    f"اسنپ‌شاپ: سود این قیمت {breakdown.actual_profit_pct:.1f}٪ است "
+                    f"و از کف {floor_pct:g}٪ کمتر است."
+                )
+
+    site_channel = channels["site"]
+    if product.final_price_site > 0:
+        method_id = site_channel.get("reference_method_id")
+        method = next(
+            (
+                m
+                for m in site_channel.get("payment_methods", [])
+                if m.get("id") == method_id and m.get("enabled", True)
+            ),
+            None,
+        )
+        if method is not None:
+            result = evaluate_method(
+                product.final_price_site,
+                product.buy_price,
+                method_id=str(method["id"]),
+                method_name=str(method["name"]),
+                commission_pct=float(method.get("platform_fee_pct", 0.0)),
+                vat_pct=float(method.get("vat_pct", 0.0)),
+                fixed_fee=float(method.get("fixed_fee_toman", 0.0)),
+                shipping_cost=float(site_channel.get("shipping_cost_toman", 0.0)),
+                free_shipping=False,
+            )
+            floor_pct = float(site_channel.get("floor_profit_pct", 3.0))
+            if result.profit_pct_of_buy < floor_pct:
+                warnings.append(
+                    f"سایت: سود {result.profit_pct_of_buy:.1f}٪ زیر کف {floor_pct:g}٪ است."
+                )
+
+    return warnings
+
+
+def _render_product_detail(
+    product: Product,
+    products_store: ProductsStore,
+    channels: dict[str, dict],
+    rates: dict[str, dict[str, dict[str, float]]],
+    names: dict[str, str],
+) -> None:
+    st.subheader(f"{product.title} — {product.color or 'بدون رنگ'}")
+    st.caption(
+        f"کد: {product.code or '—'} · دسته: {names.get(product.category, product.category)}"
+        f" · صفحه {product.source_page} · شناسه {product.id}"
+    )
+
+    snap = snappshop_quote(product, channels["snappshop"], rates)
+    digi = snappshop_quote(product, channels["digikala"], rates)
+    site = best_site_price(product, channels["site"])
+    paid, free, site_status = site_quotes(product, channels["site"])
+
+    metrics = st.columns(5)
+    metrics[0].metric("قیمت لیست", _money(product.list_price))
+    metrics[1].metric("قیمت خرید", _money(product.buy_price))
+    metrics[2].metric("اسنپ‌شاپ", _money(snap.price))
+    metrics[3].metric("دیجی‌کالا", _channel_price_text(digi.price, digi.status))
+    metrics[4].metric("سایت (پایه)", _money(site.price))
+
+    for warning in _manual_price_warnings(product, channels, rates):
+        st.warning(warning)
+
+    left, right = st.columns(2)
+
+    with left:
+        st.markdown("**اسنپ‌شاپ**")
+        if snap.status == "ready" and snap.breakdown is not None:
+            settings = channel_settings(
+                channels["snappshop"], rates, product.category, product.buy_price_pct_off
+            )
+            margin = (
+                calculate_price(
+                    product.list_price, settings, currency="toman", basis="margin"
+                )
+                if settings is not None
+                else None
+            )
+            st.dataframe(
+                _snap_frame(snap.breakdown, margin),
+                hide_index=True,
+                use_container_width=True,
+            )
+            st.caption(
+                f"سود {snap.breakdown.actual_profit_pct:.1f}٪ · "
+                f"مارجین {snap.breakdown.margin_pct:.1f}٪"
+            )
+        else:
+            st.info(snap.note or "قیمت اسنپ‌شاپ قابل محاسبه نیست.")
+
+        st.markdown("**دیجی‌کالا**")
+        if digi.status == "ready":
+            st.metric("قیمت دیجی‌کالا", _money(digi.price))
+        else:
+            st.info("دیجی‌کالا تنظیم نشده است. نرخ‌های آن را از «تنظیمات کانال‌ها» وارد کنید.")
+
+    with right:
+        st.markdown("**سایت**")
+        if paid is not None and free is not None:
+            c1, c2 = st.columns(2)
+            c1.metric("ارسال با مشتری", _money(paid.sell_price))
+            c2.metric("ارسال رایگان", _money(free.sell_price))
+            st.caption(
+                "قیمت پایه وقتی است که سبد زیر آستانه ارسال رایگان باشد و مشتری هزینه ارسال را می‌دهد."
+            )
+            st.markdown("سود روش‌های پرداخت — ارسال با مشتری")
+            st.dataframe(_method_frame(paid), hide_index=True, use_container_width=True)
+            st.markdown("سود روش‌های پرداخت — ارسال رایگان")
+            st.dataframe(_method_frame(free), hide_index=True, use_container_width=True)
+        else:
+            st.info("قیمت سایت قابل محاسبه نیست؛ نرخ‌ها و روش‌های پرداخت را بررسی کنید.")
+
+    st.divider()
+    st.markdown("**ثبت قیمت نهایی هر کانال**")
+    st.caption("صفر یعنی محاسبه خودکار. عدد بزرگ‌تر از صفر جای قیمت محاسبه‌شده را در جدول می‌گیرد.")
+
+    with st.form(f"final_prices_{product.id}"):
+        c1, c2, c3 = st.columns(3)
+        snap_manual = c1.number_input(
+            "قیمت نهایی اسنپ‌شاپ",
+            min_value=0.0,
+            step=1000.0,
+            value=float(product.final_price_snappshop),
+            format="%.0f",
+            help=f"محاسبه خودکار: {_money(snap.price)}",
+        )
+        digi_manual = c2.number_input(
+            "قیمت نهایی دیجی‌کالا",
+            min_value=0.0,
+            step=1000.0,
+            value=float(product.final_price_digikala),
+            format="%.0f",
+            help="دیجی‌کالا هنوز تنظیم نشده است.",
+        )
+        site_manual = c3.number_input(
+            "قیمت نهایی سایت",
+            min_value=0.0,
+            step=1000.0,
+            value=float(product.final_price_site),
+            format="%.0f",
+            help=f"محاسبه خودکار: {_money(site.price)}",
+        )
+        submitted = st.form_submit_button("ذخیره قیمت‌های نهایی")
+
+    if submitted:
+        product.final_price_snappshop = float(snap_manual)
+        product.final_price_digikala = float(digi_manual)
+        product.final_price_site = float(site_manual)
+        products_store.upsert(product)
+        st.success("قیمت‌های نهایی ذخیره شد.")
+        st.rerun()
+
+
+def tab_catalog_search(
+    products_store: ProductsStore,
+    channels: dict[str, dict],
+    rates: dict[str, dict[str, dict[str, float]]],
+    names: dict[str, str],
+) -> None:
+    products = products_store.list_products()
+    if not products:
+        st.info("کاتالوگ خالی است. از بخش «ورود از PDF» محصولات را اضافه کنید.")
+        return
+
+    query = st.text_input(
+        "جستجو در نام، رنگ یا کد",
+        key="catalog_query",
+        placeholder="مثلاً لامپ، آفتابی، 7180",
+    )
+
+    category_ids = sorted({p.category for p in products})
+    category_labels = ["همه دسته‌ها"] + [names.get(cid, cid) for cid in category_ids]
+    status_labels = ["همه وضعیت‌ها"] + list(PRODUCT_STATUS_LABELS.values())
+
+    c1, c2 = st.columns(2)
+    category_choice = c1.selectbox("دسته", category_labels, key="catalog_category")
+    status_choice = c2.selectbox("وضعیت", status_labels, key="catalog_status")
+
+    query_key = _norm_query(query)
+    selected_category = (
+        None
+        if category_choice == "همه دسته‌ها"
+        else category_ids[category_labels.index(category_choice) - 1]
+    )
+    selected_status = next(
+        (
+            key
+            for key, label in PRODUCT_STATUS_LABELS.items()
+            if label == status_choice
+        ),
+        None,
+    )
+
+    filtered: list[Product] = []
+    for product in products:
+        if selected_category and product.category != selected_category:
+            continue
+        if selected_status and product.status != selected_status:
+            continue
+        if query_key and query_key not in _norm_query(
+            f"{product.title} {product.color} {product.code}"
+        ):
+            continue
+        filtered.append(product)
+
+    st.caption(f"{len(filtered):,} محصول از {len(products):,} محصول")
+    if not filtered:
+        st.warning("محصولی با این فیلترها پیدا نشد.")
+        return
+
+    frame = _catalog_table(filtered, channels, rates, names)
+    event = st.dataframe(
+        frame,
+        hide_index=True,
+        use_container_width=True,
+        height=430,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="catalog_table",
+    )
+
+    selected_rows = getattr(getattr(event, "selection", None), "rows", []) or []
+    if not selected_rows:
+        st.info("برای دیدن جزئیات و ثبت قیمت نهایی، یک ردیف را انتخاب کنید.")
+        return
+
+    index = int(selected_rows[0])
+    if not 0 <= index < len(filtered):
+        return
+
+    st.divider()
+    _render_product_detail(filtered[index], products_store, channels, rates, names)
+
+
+def tab_catalog_edit(
+    products_store: ProductsStore,
+    channels: dict[str, dict],
+    rates: dict[str, dict[str, dict[str, float]]],
+    names: dict[str, str],
+) -> None:
+    products = products_store.list_products()
+    mode = st.radio(
+        "عملیات",
+        ["افزودن محصول جدید", "ویرایش محصول موجود"],
+        horizontal=True,
+        key="catalog_edit_mode",
+    )
+
+    product: Product | None = None
+    if mode == "ویرایش محصول موجود":
+        if not products:
+            st.info("محصولی برای ویرایش وجود ندارد.")
+            return
+        options = {
+            f"{p.title} · {p.color or 'بدون رنگ'} · {p.code or '—'} ({p.id})": p.id
+            for p in products
+        }
+        label = st.selectbox("محصول", list(options), key="catalog_edit_pick")
+        product = products_store.get_product(options[label])
+    if product is None:
+        product = Product(id=products_store.next_id(), code="", title="", color="")
+
+    category_ids = list(names) or sorted({p.category for p in products}) or ["lamp-string-lights"]
+    if product.category not in category_ids:
+        category_ids.append(product.category)
+    status_ids = list(PRODUCT_STATUS_LABELS)
+
+    with st.form(f"catalog_product_form_{product.id}"):
+        c1, c2 = st.columns(2)
+        title = c1.text_input("نام محصول", value=product.title)
+        code = c2.text_input("کد محصول", value=product.code)
+        c3, c4 = st.columns(2)
+        color = c3.text_input("رنگ", value=product.color)
+        category = c4.selectbox(
+            "دسته",
+            category_ids,
+            index=category_ids.index(product.category),
+            format_func=lambda cid: names.get(cid, cid),
+        )
+        c5, c6 = st.columns(2)
+        list_price = c5.number_input(
+            "قیمت لیست (تومان)",
+            min_value=0.0,
+            step=1000.0,
+            value=float(product.list_price),
+            format="%.0f",
+        )
+        discount = c6.number_input(
+            "تخفیف خرید ٪",
+            min_value=0.0,
+            max_value=100.0,
+            step=0.5,
+            value=float(product.buy_price_pct_off),
+        )
+        c7, c8 = st.columns(2)
+        status = c7.selectbox(
+            "وضعیت",
+            status_ids,
+            index=status_ids.index(product.status) if product.status in status_ids else 0,
+            format_func=lambda s: PRODUCT_STATUS_LABELS[s],
+        )
+        unit = c8.text_input("واحد", value=product.unit)
+        c9, c10 = st.columns(2)
+        pack_qty = c9.number_input(
+            "تعداد در بسته", min_value=1, step=1, value=int(product.pack_qty)
+        )
+        source_page = c10.number_input(
+            "صفحه منبع", min_value=0, step=1, value=int(product.source_page)
+        )
+        notes = st.text_area("یادداشت", value=product.notes)
+
+        submitted = st.form_submit_button("ذخیره محصول")
+
+    if submitted:
+        if not title.strip():
+            st.error("نام محصول نمی‌تواند خالی باشد.")
+            return
+        data = product.to_dict()
+        data.update(
+            {
+                "title": title.strip(),
+                "code": code.strip(),
+                "color": color.strip(),
+                "category": category,
+                "list_price": float(list_price),
+                "buy_price_pct_off": float(discount),
+                "status": status,
+                "unit": unit.strip() or "عدد",
+                "pack_qty": int(pack_qty),
+                "source_page": int(source_page),
+                "notes": notes.strip(),
+            }
+        )
+        products_store.upsert(Product.from_dict(data))
+        st.success("محصول ذخیره شد.")
+        st.rerun()
+
+    if mode == "ویرایش محصول موجود":
+        st.divider()
+        st.markdown("**حذف محصول**")
+        confirm = st.checkbox("از حذف این محصول مطمئن هستم.", key=f"delete_confirm_{product.id}")
+        if st.button("حذف محصول", disabled=not confirm):
+            products_store.delete(product.id)
+            st.success("محصول حذف شد.")
+            st.rerun()
+
+
+def tab_catalog_import(products_store: ProductsStore) -> None:
+    st.markdown(
+        "فایل PDF لیست قیمت را بارگذاری کنید. ابتدا فایل تحلیل می‌شود و گزارش "
+        "تعداد محصولات، قیمت‌های ناموجود و هشدارها نمایش داده می‌شود؛ سپس ثبت نهایی را تأیید می‌کنید."
+    )
+    st.caption("تحلیل فایل‌های بزرگ ممکن است یک تا سه دقیقه طول بکشد.")
+
+    uploaded = st.file_uploader("فایل PDF لیست قیمت", type=["pdf"], key="catalog_pdf")
+    if uploaded is None:
+        return
+
+    if st.button("تحلیل فایل", type="primary"):
+        with st.spinner("در حال خواندن جدول‌های PDF..."):
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as handle:
+                handle.write(uploaded.getvalue())
+                temp_path = handle.name
+            try:
+                report = parse_pricelist(temp_path)
+            finally:
+                Path(temp_path).unlink(missing_ok=True)
+        st.session_state["catalog_parse_report"] = report
+        st.session_state["catalog_parse_name"] = uploaded.name
+
+    report = st.session_state.get("catalog_parse_report")
+    if report is None:
+        return
+
+    st.markdown(f"**گزارش تحلیل: {st.session_state.get('catalog_parse_name', '')}**")
+    counts: dict[str, int] = {}
+    for variant in report.variants:
+        counts[variant.status] = counts.get(variant.status, 0) + 1
+    available = counts.get("available", 0)
+    coming_soon = counts.get("coming_soon", 0)
+    unknown = counts.get("unknown", 0)
+    no_code = sum(1 for variant in report.variants if not variant.code)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("کل تنوع", len(report.variants))
+    m2.metric("قیمت‌دار", available)
+    m3.metric("به‌زودی", coming_soon)
+    m4.metric("بدون کد", no_code)
+
+    preview = pd.DataFrame(
+        [
+            {
+                "صفحه": variant.page,
+                "ردیف": variant.row_no,
+                "نام": variant.title,
+                "رنگ": variant.color,
+                "کد": variant.code or "—",
+                "قیمت": _money(variant.price),
+                "وضعیت": variant.status,
+            }
+            for variant in report.variants[:200]
+        ]
+    )
+    st.dataframe(preview, hide_index=True, use_container_width=True)
+    st.caption("فقط ۲۰۰ ردیف اول نمایش داده می‌شود.")
+
+    if report.warnings:
+        with st.expander(f"هشدارها ({len(report.warnings)})"):
+            for warning in report.warnings:
+                st.write(f"- {warning}")
+
+    if unknown:
+        st.warning(f"{unknown} تنوع قیمت ندارد و با قیمت صفر ثبت می‌شود.")
+
+    if st.button("ثبت در کاتالوگ", type="primary"):
+        with st.spinner("در حال ثبت محصولات..."):
+            imported = products_store.import_from_parse(report.variants)
+        st.session_state.pop("catalog_parse_report", None)
+        st.session_state.pop("catalog_parse_name", None)
+        st.success(f"{imported:,} تنوع در کاتالوگ ثبت یا به‌روزرسانی شد.")
+        st.rerun()
+
+
+def tab_catalog_channels(
+    channels_store: ChannelsStore,
+    rates_path: Path,
+    rates: dict[str, dict[str, dict[str, float]]],
+    names: dict[str, str],
+) -> None:
+    channels = {c.id: c for c in channels_store.list_channels()}
+    labels = {cid: channel.name for cid, channel in channels.items()}
+    choice = st.radio(
+        "کانال",
+        list(channels),
+        format_func=lambda cid: labels.get(cid, cid),
+        horizontal=True,
+        key="catalog_channel_choice",
+    )
+    channel = channels[choice]
+    channel_dict = channel.to_dict()
+
+    with st.form(f"channel_form_{choice}"):
+        st.markdown(f"**تنظیمات {channel.name}**")
+        ready = st.checkbox("آماده قیمت‌گذاری", value=bool(channel.ready))
+        profit_pct = st.number_input(
+            "سود هدف ٪",
+            min_value=0.0,
+            max_value=99.0,
+            step=0.5,
+            value=float(channel.profit_pct),
+        )
+        floor_profit_pct = st.number_input(
+            "کف سود ٪ (هشدار)",
+            min_value=0.0,
+            max_value=99.0,
+            step=0.5,
+            value=float(channel.floor_profit_pct),
+        )
+        rounding = st.number_input(
+            "گرد کردن (تومان)",
+            min_value=1.0,
+            step=1000.0,
+            value=float(channel.rounding_toman),
+        )
+
+        if choice in ("snappshop", "digikala"):
+            c1, c2 = st.columns(2)
+            commission = c1.number_input(
+                "کمیسیون پایه ٪ (اگر نرخ دسته نباشد)",
+                min_value=0.0,
+                max_value=50.0,
+                step=0.1,
+                value=float(channel.commission_pct),
+            )
+            infra = c2.number_input(
+                "زیرساخت پایه ٪",
+                min_value=0.0,
+                max_value=20.0,
+                step=0.1,
+                value=float(channel.infra_fee_pct),
+            )
+            c3, c4 = st.columns(2)
+            vat = c3.number_input(
+                "مالیات روی کارمزد ٪",
+                min_value=0.0,
+                max_value=50.0,
+                step=0.5,
+                value=float(channel.vat_pct),
+            )
+            vat_on_infra = c4.checkbox("مالیات روی زیرساخت", value=bool(channel.vat_on_infra))
+            c5, c6, c7 = st.columns(3)
+            shipping_pct = c5.number_input(
+                "ارسال ٪ از قیمت فروش",
+                min_value=0.0,
+                max_value=50.0,
+                step=0.1,
+                value=float(channel.shipping_pct),
+            )
+            shipping_floor = c6.number_input(
+                "کف ارسال (تومان)",
+                min_value=0.0,
+                step=1000.0,
+                value=float(channel.shipping_floor_toman),
+            )
+            shipping_ceiling = c7.number_input(
+                "سقف ارسال (تومان)",
+                min_value=0.0,
+                step=1000.0,
+                value=float(channel.shipping_ceiling_toman),
+            )
+            notes = st.text_area("یادداشت", value=channel.notes)
+        else:
+            c1, c2 = st.columns(2)
+            basis = c1.selectbox(
+                "مبنای سود",
+                ["markup", "margin"],
+                index=0 if channel.profit_basis == "markup" else 1,
+                format_func=lambda b: "مارک‌آپ (٪ خرید)" if b == "markup" else "مارجین (٪ فروش)",
+            )
+            threshold = c2.number_input(
+                "آستانه ارسال رایگان (تومان)",
+                min_value=0.0,
+                step=100_000.0,
+                value=float(channel.free_shipping_threshold_toman),
+            )
+            c3, c4 = st.columns(2)
+            shipping_cost = c3.number_input(
+                "هزینه هر ارسال (تومان)",
+                min_value=0.0,
+                step=10_000.0,
+                value=float(channel.shipping_cost_toman),
+            )
+            customer_shipping = c4.number_input(
+                "هزینه ارسال دریافتی از مشتری (تومان)",
+                min_value=0.0,
+                step=10_000.0,
+                value=float(channel.customer_shipping_cost_toman),
+            )
+            method_options = [m.id for m in channel.payment_methods if m.enabled]
+            reference = st.selectbox(
+                "روش مرجع قیمت سایت",
+                method_options or [""],
+                index=method_options.index(channel.reference_method_id)
+                if channel.reference_method_id in method_options
+                else 0,
+                format_func=lambda mid: next(
+                    (m.name for m in channel.payment_methods if m.id == mid), mid or "—"
+                ),
+            )
+            notes = st.text_area("یادداشت", value=channel.notes)
+
+        saved = st.form_submit_button("ذخیره تنظیمات کانال")
+
+    if saved:
+        data = channel.to_dict()
+        data.update(
+            {
+                "ready": bool(ready),
+                "profit_pct": float(profit_pct),
+                "floor_profit_pct": float(floor_profit_pct),
+                "rounding_toman": float(rounding),
+                "notes": notes.strip(),
+            }
+        )
+        if choice in ("snappshop", "digikala"):
+            data.update(
+                {
+                    "commission_pct": float(commission),
+                    "infra_fee_pct": float(infra),
+                    "vat_pct": float(vat),
+                    "vat_on_infra": bool(vat_on_infra),
+                    "shipping_pct": float(shipping_pct),
+                    "shipping_floor_toman": float(shipping_floor),
+                    "shipping_ceiling_toman": float(shipping_ceiling),
+                }
+            )
+        else:
+            data.update(
+                {
+                    "profit_basis": basis,
+                    "free_shipping_threshold_toman": float(threshold),
+                    "shipping_cost_toman": float(shipping_cost),
+                    "customer_shipping_cost_toman": float(customer_shipping),
+                    "reference_method_id": reference,
+                }
+            )
+        channels_store.upsert_channel(ChannelConfig.from_dict(data))
+        st.success("تنظیمات کانال ذخیره شد.")
+        st.rerun()
+
+    if choice == "site":
+        st.divider()
+        st.markdown("**روش‌های پرداخت سایت**")
+        methods_frame = pd.DataFrame(
+            [
+                {
+                    "id": method.id,
+                    "نام": method.name,
+                    "کارمزد ٪": method.platform_fee_pct,
+                    "مالیات ٪": method.vat_pct,
+                    "کارمزد ثابت": method.fixed_fee_toman,
+                    "فعال": method.enabled,
+                }
+                for method in channel.payment_methods
+            ]
+        )
+        edited = st.data_editor(
+            methods_frame,
+            hide_index=True,
+            use_container_width=True,
+            disabled=["id"],
+            column_config={
+                "id": st.column_config.TextColumn("شناسه"),
+                "نام": st.column_config.TextColumn("نام"),
+                "کارمزد ٪": st.column_config.NumberColumn(min_value=0.0, max_value=50.0, step=0.1),
+                "مالیات ٪": st.column_config.NumberColumn(min_value=0.0, max_value=50.0, step=0.5),
+                "کارمزد ثابت": st.column_config.NumberColumn(min_value=0.0, step=1000.0),
+                "فعال": st.column_config.CheckboxColumn(),
+            },
+            key="site_methods_editor",
+        )
+        if st.button("ذخیره روش‌های پرداخت"):
+            new_methods = [
+                PaymentMethodConfig(
+                    id=str(row["id"]),
+                    name=str(row["نام"]),
+                    channel="site",
+                    method=next(
+                        (m.method for m in channel.payment_methods if m.id == row["id"]),
+                        "direct",
+                    ),
+                    platform_fee_pct=float(row["کارمزد ٪"]),
+                    vat_pct=float(row["مالیات ٪"]),
+                    fixed_fee_toman=float(row["کارمزد ثابت"]),
+                    shipping_fee_pct=next(
+                        (
+                            m.shipping_fee_pct
+                            for m in channel.payment_methods
+                            if m.id == row["id"]
+                        ),
+                        0.0,
+                    ),
+                    settlement_days=next(
+                        (
+                            m.settlement_days
+                            for m in channel.payment_methods
+                            if m.id == row["id"]
+                        ),
+                        0,
+                    ),
+                    installments=next(
+                        (
+                            m.installments
+                            for m in channel.payment_methods
+                            if m.id == row["id"]
+                        ),
+                        1,
+                    ),
+                    enabled=bool(row["فعال"]),
+                )
+                for _, row in edited.iterrows()
+            ]
+            data = channel.to_dict()
+            data["payment_methods"] = [method.to_dict() for method in new_methods]
+            channels_store.upsert_channel(ChannelConfig.from_dict(data))
+            st.success("روش‌های پرداخت ذخیره شد.")
+            st.rerun()
+
+    st.divider()
+    st.markdown("**نرخ دسته‌ها (اسنپ‌شاپ)**")
+    st.caption("این نرخ‌ها بر قیمت همه محصولات همان دسته اعمال می‌شود.")
+    rate_rows = []
+    for category_id in rates:
+        snapp_rate = rates[category_id].get("snappshop", {})
+        rate_rows.append(
+            {
+                "id": category_id,
+                "دسته": names.get(category_id, category_id),
+                "کمیسیون ٪": float(snapp_rate.get("commission_pct", 0.0)),
+                "زیرساخت ٪": float(snapp_rate.get("infra_pct", 0.0)),
+            }
+        )
+    edited_rates = st.data_editor(
+        pd.DataFrame(rate_rows),
+        hide_index=True,
+        use_container_width=True,
+        disabled=["id", "دسته"],
+        column_config={
+            "id": st.column_config.TextColumn("شناسه"),
+            "دسته": st.column_config.TextColumn("دسته"),
+            "کمیسیون ٪": st.column_config.NumberColumn(min_value=0.0, max_value=50.0, step=0.1),
+            "زیرساخت ٪": st.column_config.NumberColumn(min_value=0.0, max_value=20.0, step=0.1),
+        },
+        key="category_rates_editor",
+    )
+    if st.button("ذخیره نرخ دسته‌ها"):
+        for _, row in edited_rates.iterrows():
+            category_id = str(row["id"])
+            rates.setdefault(category_id, {})["snappshop"] = {
+                "commission_pct": float(row["کمیسیون ٪"]),
+                "infra_pct": float(row["زیرساخت ٪"]),
+            }
+        save_category_rates(rates_path, rates, names)
+        st.success("نرخ دسته‌ها ذخیره شد.")
+        st.rerun()
+
+
+def tab_catalog_help() -> None:
+    guide = Path(__file__).resolve().parent / "docs" / "راهنمای-ماشین-حساب.md"
+    if guide.exists():
+        st.markdown(guide.read_text(encoding="utf-8"))
+    else:
+        st.info("فایل راهنما پیدا نشد: docs/راهنمای-ماشین-حساب.md")
+
+
+def tab_catalog(shops_store: ShopsStore) -> None:
+    shop, products_store, channels_store, rates_path, rates, names, channels = _shop_context(
+        shops_store
+    )
+
+    st.markdown(f"### کاتالوگ {shop.name}")
+    st.caption(
+        "قیمت خرید = قیمت لیست × (۱ − تخفیف خرید). قیمت هر کانال از نرخ دسته و تنظیمات همان کانال محاسبه می‌شود."
+    )
+
+    search_tab, edit_tab, import_tab, channels_tab, help_tab = st.tabs(
+        [
+            "جستجو و قیمت‌گذاری",
+            "افزودن / ویرایش",
+            "ورود از PDF",
+            "تنظیمات کانال‌ها",
+            "راهنما",
+        ]
+    )
+    with search_tab:
+        tab_catalog_search(products_store, channels, rates, names)
+    with edit_tab:
+        tab_catalog_edit(products_store, channels, rates, names)
+    with import_tab:
+        tab_catalog_import(products_store)
+    with channels_tab:
+        tab_catalog_channels(channels_store, rates_path, rates, names)
+    with help_tab:
+        tab_catalog_help()
+
+
 def main() -> None:
     inject_rtl()
     store = get_store()
+    shops_store = get_shops_store()
 
     st.title("ماشین‌حساب قیمت محصول")
     st.markdown(
@@ -1572,9 +2550,26 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    tab1, tab2, tab5, tab4, tab3, tab6 = st.tabs(
+    shops = shops_store.list_shops()
+    if shops:
+        labels = {shop["name"]: shop["id"] for shop in shops}
+        active_id = shops_store.data.get("active_shop_id")
+        default_label = next(
+            (name for name, sid in labels.items() if sid == active_id),
+            next(iter(labels)),
+        )
+        with st.sidebar:
+            st.markdown("### فروشگاه فعال")
+            selected_label = st.selectbox(
+                "فروشگاه", list(labels), index=list(labels).index(default_label), key="shop_selector"
+            )
+        if labels[selected_label] != active_id:
+            shops_store.set_active_shop(labels[selected_label])
+
+    tab1, tab_catalog_tab, tab2, tab5, tab4, tab3, tab6 = st.tabs(
         [
             "ماشین‌حساب تکی",
+            "پایگاه محصولات",
             "پردازش دسته‌ای (Excel/CSV)",
             "ستاپ بلک‌فرایدی",
             "تحلیل گزارش تسویه",
@@ -1584,6 +2579,8 @@ def main() -> None:
     )
     with tab1:
         tab_calculator(store)
+    with tab_catalog_tab:
+        tab_catalog(shops_store)
     with tab2:
         tab_batch(store)
     with tab5:

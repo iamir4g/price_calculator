@@ -27,8 +27,13 @@ SHEET_SALES = "فروش"
 SHEET_COMMISSION = "کمیسیون فروش"
 SHEET_INFRA = "هزینه توسعه زیرساخت"
 SHEET_SHIPPING = "هزینه ارسال اکسپرس"
+SHEET_WAREHOUSE_SHIPPING = "هزینه ارسال به انبار و پردازش"
+SHEET_FAST_WAREHOUSE_SHIPPING = "هزینه ارسال سریع به انبار"
+SHEET_PENALTY = "جرائم سفارشات"
+SHEET_OTHER = "سایر"
 
 REQUIRED_SHEETS = (SHEET_SALES, SHEET_COMMISSION, SHEET_INFRA, SHEET_SHIPPING)
+ORDER_SHIPPING_SHEETS = (SHEET_SHIPPING, SHEET_WAREHOUSE_SHIPPING, SHEET_FAST_WAREHOUSE_SHIPPING)
 
 # Sheets that are empty for a seller who only uses express shipping and has no
 # cancellations. If they contain rows we show them (they change your payout).
@@ -203,16 +208,33 @@ def parse_settlement_report(file_bytes: bytes) -> SettlementReport:
          "commission_base": 0.0, "commission_vat": 0.0, "infra_base": 0.0, "infra_vat": 0.0}
     )
 
-    # express shipping: one row per order
-    ship_sheet = sheets[SHEET_SHIPPING].copy()
-    ship_sheet["order"] = ship_sheet["شماره سفارش"].map(_order_str)
-    ship_sheet["amount"] = _num(ship_sheet["بدهکار(تومان)"]) - _num(ship_sheet["بستانکار(تومان)"])
-    ship_by_order = ship_sheet.groupby("order")["amount"].sum()
+    ship_frames = []
+    for name in ORDER_SHIPPING_SHEETS:
+        sh = sheets.get(name)
+        if sh is None or sh.empty or "شماره سفارش" not in sh.columns:
+            continue
+        ship_frames.append(
+            pd.DataFrame(
+                {
+                    "order": sh["شماره سفارش"].map(_order_str),
+                    "amount": _num(sh["بدهکار(تومان)"]) - _num(sh["بستانکار(تومان)"]),
+                }
+            )
+        )
+    ship_by_order = pd.concat(ship_frames).groupby("order")["amount"].sum() if ship_frames else pd.Series(dtype=float)
+
+    penalty_by_order = pd.Series(dtype=float)
+    penalty_sheet = sheets.get(SHEET_PENALTY)
+    if penalty_sheet is not None and not penalty_sheet.empty and "شماره سفارش" in penalty_sheet.columns:
+        penalty_by_order = _num(penalty_sheet["مبلغ با مالیات"]).groupby(
+            penalty_sheet["شماره سفارش"].map(_order_str)
+        ).sum()
 
     order_sales = lines.groupby("order")["sales"].transform("sum")
-    order_ship = lines["order"].map(ship_by_order).fillna(0.0)
-    lines["shipping"] = (order_ship * lines["sales"] / order_sales.where(order_sales > 0, 1.0)).where(order_sales > 0, 0.0)
-    lines["net"] = lines["sales"] - lines["commission"] - lines["infra"] - lines["shipping"]
+    share = (lines["sales"] / order_sales.where(order_sales > 0, 1.0)).where(order_sales > 0, 0.0)
+    lines["shipping"] = lines["order"].map(ship_by_order).fillna(0.0) * share
+    lines["penalty"] = lines["order"].map(penalty_by_order).fillna(0.0) * share
+    lines["net"] = lines["sales"] - lines["commission"] - lines["infra"] - lines["shipping"] - lines["penalty"]
 
     # ---- orders -------------------------------------------------------------
     g = lines.groupby("order")
@@ -226,12 +248,14 @@ def parse_settlement_report(file_bytes: bytes) -> SettlementReport:
             "infra": g["infra"].sum(),
         }
     )
-    orders = orders.join(ship_by_order.rename("shipping"), how="outer")
-    orders[["units", "sales", "commission", "infra", "shipping"]] = orders[
-        ["units", "sales", "commission", "infra", "shipping"]
+    orders = orders.join(ship_by_order.rename("shipping"), how="outer").join(
+        penalty_by_order.rename("penalty"), how="outer"
+    )
+    orders[["units", "sales", "commission", "infra", "shipping", "penalty"]] = orders[
+        ["units", "sales", "commission", "infra", "shipping", "penalty"]
     ].fillna(0.0)
     orders["shipping_pct"] = (orders["shipping"] / orders["sales"].where(orders["sales"] > 0)) * 100
-    orders["net"] = orders["sales"] - orders["commission"] - orders["infra"] - orders["shipping"]
+    orders["net"] = orders["sales"] - orders["commission"] - orders["infra"] - orders["shipping"] - orders["penalty"]
     orders = orders.reset_index().rename(columns={"index": "order"})
     orders = orders.sort_values(["order_date", "order"], na_position="last").reset_index(drop=True)
 
@@ -269,11 +293,19 @@ def parse_settlement_report(file_bytes: bytes) -> SettlementReport:
         "commission": float(lines["commission"].sum()),
         "infra": float(lines["infra"].sum()),
         "shipping": float(ship_by_order.sum()),
+        "penalty": float(penalty_by_order.sum()),
         "units": float(lines["qty"].sum()),
         "orders": float(lines["order"].nunique()),
         "seller_discount": float(lines["seller_discount"].sum()),
     }
-    totals["net"] = totals["sales"] - totals["commission"] - totals["infra"] - totals["shipping"]
+    totals["net"] = totals["sales"] - totals["commission"] - totals["infra"] - totals["shipping"] - totals["penalty"]
+
+    other = sheets.get(SHEET_OTHER)
+    other_amount = 0.0
+    if other is not None and {"بدهکار(تومان)", "بستانکار(تومان)"} <= set(other.columns):
+        other_amount = float(_num(other["بستانکار(تومان)"]).sum() - _num(other["بدهکار(تومان)"]).sum())
+    totals["other"] = other_amount
+    totals["payout"] = totals["net"] + other_amount
 
     adjustments: list[tuple[str, int, float]] = []
     for name, (kind, cols) in EXTRA_SHEETS.items():
