@@ -9,7 +9,12 @@ from typing import Any, Mapping
 
 import pandas as pd
 
-from services.calculator import Currency, calculate_bundle, calculate_competitive_price
+from services.calculator import (
+    Currency,
+    calculate_bundle,
+    calculate_competitive_price,
+    profit_pct_for_basis,
+)
 
 # Common column name candidates for base (manufacturer list) price
 BASE_PRICE_CANDIDATES = (
@@ -149,6 +154,7 @@ def process_dataframe(
     base_price_column: str,
     currency: Currency,
     bundle_quantity: int | None = None,
+    basis: str | None = None,
 ) -> pd.DataFrame:
     """
     Append calculated pricing columns to a copy of ``df``.
@@ -161,9 +167,15 @@ def process_dataframe(
     list price x (1 - discount) for that row.
     A competitor-price column (name containing ``رقیب``) adds the recommended
     price columns; a ``کف حاشیه`` column overrides the profit floor per row.
+    ``basis`` (``markup`` or ``margin``) selects the profit basis for the single,
+    bundle and competitive columns; defaults to ``settings['profit_basis']``.
     """
     if base_price_column not in df.columns:
         raise ValueError(f"ستون قیمت پایه یافت نشد: {base_price_column}")
+
+    chosen_basis = str(basis if basis is not None else settings.get("profit_basis", "markup"))
+    if chosen_basis not in ("markup", "margin"):
+        raise ValueError("مبنای سود باید markup یا margin باشد.")
 
     result = df.copy()
     columns = [str(c) for c in result.columns]
@@ -229,7 +241,9 @@ def process_dataframe(
                 price = _parse_number(result.iloc[idx][base_price_column]) if base_is_buy else buy_value
             else:
                 price = _parse_number(result.iloc[idx][base_price_column])
-            bun = calculate_bundle(price, row_settings, bundle_quantity, currency=currency)
+            bun = calculate_bundle(
+                price, row_settings, bundle_quantity, currency=currency, basis=chosen_basis  # type: ignore[arg-type]
+            )
             b = bun.single
             competitor = None
             if comp_col is not None:
@@ -244,7 +258,12 @@ def process_dataframe(
                 except ValueError:
                     floor_pct = None
             quote = calculate_competitive_price(
-                price, row_settings, competitor, floor_profit_pct=floor_pct, currency=currency
+                price,
+                row_settings,
+                competitor,
+                floor_profit_pct=floor_pct,
+                currency=currency,
+                basis=chosen_basis,  # type: ignore[arg-type]
             )
             values = {
                 "partner_discount": round(b.partner_discount_amount),
@@ -259,7 +278,7 @@ def process_dataframe(
                 "sell_price": round(b.sell_price),
                 "net_received": round(b.net_received),
                 "profit": round(b.profit),
-                "profit_pct": round(b.actual_profit_pct, 2),
+                "profit_pct": round(profit_pct_for_basis(b, chosen_basis), 2),
                 "site_price": round(b.site_price),
                 "bundle_qty": bun.quantity,
                 "bundle_price": round(bun.bundle.sell_price),
@@ -270,7 +289,7 @@ def process_dataframe(
                 "min_qty_ship": bun.min_qty_for_max_shipping,
                 "floor_price": round(quote.floor.sell_price),
                 "rec_price": round(quote.recommended_price),
-                "rec_profit_pct": round(quote.recommended.actual_profit_pct, 2),
+                "rec_profit_pct": round(profit_pct_for_basis(quote.recommended, chosen_basis), 2),
                 "rec_status": _STATUS_TEXT[quote.status],
             }
         except (ValueError, TypeError):
@@ -282,7 +301,10 @@ def process_dataframe(
     for k in keys:
         if k in skip:
             continue
-        result[OUTPUT_COLUMNS[k]] = out[k]
+        header = OUTPUT_COLUMNS[k]
+        if k == "profit_pct" and chosen_basis == "margin":
+            header = "درصد سود از قیمت فروش"
+        result[header] = out[k]
     return result
 
 

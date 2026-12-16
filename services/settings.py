@@ -22,7 +22,8 @@ DEFAULT_PLATFORM_TEMPLATE: dict[str, Any] = {
     "infra_fee_pct": 0.6,  # infrastructure development fee, % of selling price
     "vat_pct": 10.0,  # VAT charged on the commission (and infra fee if enabled)
     "vat_on_infra": True,
-    "profit_pct": 10.0,  # target profit, % of BUY price
+    "profit_pct": 10.0,  # target profit, relative to BUY price (or selling price if margin)
+    "profit_basis": "markup",  # markup: % of buy price | margin: % of selling price
     "partner_discount_pct": 0.0,  # discount off the manufacturer list price
     "site_markup_pct": 10.0,
     "shipping_pct": 7.0,  # % of selling price, clamped by floor/ceiling
@@ -43,6 +44,7 @@ REQUIRED_FIELDS = (
     "vat_pct",
     "vat_on_infra",
     "profit_pct",
+    "profit_basis",
     "partner_discount_pct",
     "site_markup_pct",
     "shipping_pct",
@@ -176,6 +178,8 @@ class SettingsStore:
 
         if payload["default_currency"] not in ("rial", "toman"):
             raise ValueError("واحد پول باید rial یا toman باشد.")
+        if payload["profit_basis"] not in ("markup", "margin"):
+            raise ValueError("مبنای سود باید markup یا margin باشد.")
 
         for key in (
             "platform_fee_pct",

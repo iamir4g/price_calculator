@@ -313,6 +313,7 @@ class BundleBreakdown:
     unit_price_in_bundle: float  # bundle price / quantity
     saving_pct: float  # price drop per unit vs selling alone (can be ~0 or negative)
     min_qty_for_max_shipping: int  # units needed in one order to hit the shipping ceiling
+    basis: Literal["markup", "margin"] = "markup"
 
     @property
     def bundle_price(self) -> float:
@@ -327,6 +328,8 @@ def calculate_bundle(
     settings: Mapping[str, Any],
     quantity: int | None = None,
     currency: Currency | None = None,
+    *,
+    basis: Literal["markup", "margin"] = "markup",
 ) -> BundleBreakdown:
     """
     Price a bundle of ``quantity`` identical units sold as one order.
@@ -335,14 +338,20 @@ def calculate_bundle(
     one product whose list price is ``base_price * quantity``: the target profit
     scales with quantity, but shipping (floor/percent/ceiling) applies once to
     the whole order. This mirrors columns M-Q of the Excel sheet.
+
+    ``basis`` selects the profit target: ``"markup"`` (profit % of buy price) or
+    ``"margin"`` (profit % of selling price). Both the single and bundle prices
+    use the same basis so ``saving_pct`` compares like with like.
     """
+    if basis not in ("markup", "margin"):
+        raise ValueError("مبنای سود باید markup یا margin باشد.")
     qty = int(quantity if quantity is not None else settings.get("bundle_quantity", 3))
     if qty < 1:
         raise ValueError("تعداد در باندل باید حداقل ۱ باشد.")
 
     cur: Currency = currency or settings.get("default_currency", "toman")  # type: ignore[assignment]
-    single = calculate_price(base_price, settings, currency=cur)
-    bundle = calculate_price(base_price * qty, settings, currency=cur)
+    single = calculate_price(base_price, settings, currency=cur, basis=basis)
+    bundle = calculate_price(base_price * qty, settings, currency=cur, basis=basis)
 
     unit_price = bundle.sell_price / qty
     saving_pct = (1.0 - unit_price / single.sell_price) * 100.0 if single.sell_price > 0 else 0.0
@@ -361,6 +370,7 @@ def calculate_bundle(
         unit_price_in_bundle=unit_price,
         saving_pct=saving_pct,
         min_qty_for_max_shipping=min_qty,
+        basis=basis,
     )
 
 
@@ -384,6 +394,7 @@ class CompetitiveQuote:
     floor: PriceBreakdown  # price at the minimum acceptable profit
     target: PriceBreakdown  # price at the target profit (settings.profit_pct)
     recommended: PriceBreakdown
+    basis: Literal["markup", "margin"] = "markup"
 
     @property
     def recommended_price(self) -> float:
@@ -405,16 +416,21 @@ def calculate_competitive_price(
     floor_profit_pct: float | None = None,
     step: float | None = None,
     currency: Currency | None = None,
+    basis: Literal["markup", "margin"] = "markup",
 ) -> CompetitiveQuote:
     """
     Price just below the competitor, but never below the profit floor.
 
     ``floor_profit_pct`` (default ``settings['floor_profit_pct']``) is the lowest
-    profit, relative to the buy price, you accept. ``step`` (default
-    ``settings['competitor_step_toman']``, converted to the calculation currency)
-    is how far below the competitor to sit. The competitor target is rounded DOWN
-    to the platform's price grid (``rounding_toman``).
+    profit you accept. Its meaning follows ``basis``: ``"markup"`` = % of the buy
+    price, ``"margin"`` = % of the selling price. The floor and target prices are
+    both computed with the same basis, so the comparison is apples-to-apples.
+    ``step`` (default ``settings['floor_profit_pct']``) is how far below the
+    competitor to sit. The competitor target is rounded DOWN to the platform's
+    price grid (``rounding_toman``).
     """
+    if basis not in ("markup", "margin"):
+        raise ValueError("مبنای سود باید markup یا margin باشد.")
     cur: Currency = currency or settings.get("default_currency", "toman")  # type: ignore[assignment]
     floor_pct = float(floor_profit_pct if floor_profit_pct is not None else settings.get("floor_profit_pct", 3))
     if floor_pct < 0:
@@ -422,20 +438,20 @@ def calculate_competitive_price(
     step_cur = float(step) if step is not None else _from_toman(float(settings.get("competitor_step_toman", 1000)), cur)
     grid = _from_toman(float(settings.get("rounding_toman", 1000)), cur)
 
-    target = calculate_price(base_price, settings, currency=cur)
-    floor_bd = calculate_price(base_price, {**settings, "profit_pct": floor_pct}, currency=cur)
+    target = calculate_price(base_price, settings, currency=cur, basis=basis)
+    floor_bd = calculate_price(base_price, {**settings, "profit_pct": floor_pct}, currency=cur, basis=basis)
 
     if competitor_price is None or competitor_price <= 0:
-        return CompetitiveQuote("no_competitor", None, step_cur, floor_pct, floor_bd, target, target)
+        return CompetitiveQuote("no_competitor", None, step_cur, floor_pct, floor_bd, target, target, basis)
 
     competitor_target = _round_down(competitor_price - step_cur, grid)
     if competitor_target >= floor_bd.sell_price:
-        rec = calculate_price(base_price, settings, currency=cur, fixed_sell_price=competitor_target)
+        rec = calculate_price(base_price, settings, currency=cur, fixed_sell_price=competitor_target, basis=basis)
         status = "follow"
     else:
         rec = floor_bd
         status = "floor"
-    return CompetitiveQuote(status, float(competitor_price), step_cur, floor_pct, floor_bd, target, rec)
+    return CompetitiveQuote(status, float(competitor_price), step_cur, floor_pct, floor_bd, target, rec, basis)
 
 
 def list_price_for_discount(
@@ -463,6 +479,11 @@ def list_price_for_discount(
 
 
 ProfitStatus = Literal["loss", "breakeven", "below_floor", "ok"]
+
+
+def profit_pct_for_basis(result: PriceBreakdown, basis: str = "markup") -> float:
+    """The profit percent to compare with the floor for the chosen basis."""
+    return result.margin_pct if basis == "margin" else result.actual_profit_pct
 
 
 def profit_status(

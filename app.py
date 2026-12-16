@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import altair as alt
 import pandas as pd
@@ -42,6 +43,7 @@ from services.calculator import (
     format_amount,
     list_price_for_discount,
     min_profitable_quantity,
+    profit_pct_for_basis,
     profit_status,
 )
 from services.monthly import (
@@ -305,6 +307,14 @@ def render_muted_note(text: str) -> None:
     )
 
 
+def _basis_share_label(basis: str) -> str:
+    return "از قیمت فروش" if basis == "margin" else "از قیمت خرید"
+
+
+def _basis_option_label(basis: str) -> str:
+    return "مارجین (٪ فروش)" if basis == "margin" else "مارک‌آپ (٪ خرید)"
+
+
 def tab_calculator(store: SettingsStore) -> None:
     platforms = platform_options(store)
     if not platforms:
@@ -451,6 +461,9 @@ def tab_calculator(store: SettingsStore) -> None:
         )
 
     st.subheader("قیمت‌گذاری رقابتی")
+    st.caption(
+        "کف سود و قیمت هدف یک‌بار با مبنای مارک‌آپ و یک‌بار با مبنای مارجین حساب می‌شود؛ هر دو کنار هم آمده‌اند."
+    )
     cc1, cc2 = st.columns(2)
     with cc1:
         raw_comp = st.text_input(
@@ -462,7 +475,7 @@ def tab_calculator(store: SettingsStore) -> None:
         )
     with cc2:
         floor_pct = st.number_input(
-            "کف سود (٪ از قیمت خرید)",
+            "کف سود (٪ بر اساس مبنای سود)",
             min_value=0.0,
             value=float(active.get("floor_profit_pct", 3.0)),
             step=0.5,
@@ -476,49 +489,64 @@ def tab_calculator(store: SettingsStore) -> None:
         except ValueError:
             st.error("قیمت رقیب نامعتبر است. فقط عدد وارد کنید.")
 
+    quotes: dict[str, Any] = {}
     try:
-        quote = calculate_competitive_price(
-            base_price, calc_settings, competitor, floor_profit_pct=floor_pct, currency=currency
-        )
+        for basis in ("markup", "margin"):
+            quotes[basis] = calculate_competitive_price(
+                base_price,
+                calc_settings,
+                competitor,
+                floor_profit_pct=floor_pct,
+                currency=currency,
+                basis=basis,  # type: ignore[arg-type]
+            )
     except ValueError as exc:
         st.error(str(exc))
         return
 
-    q_left, q_right = st.columns(2)
-    with q_left:
-        render_amount_card(
-            f"قیمت کف (سود {quote.floor_profit_pct:g}٪)",
-            quote.floor.sell_price,
-            currency,
-        )
-        if competitor:
-            render_amount_card("قیمت رقیب", competitor, currency)
-    with q_right:
-        render_amount_card(
-            "قیمت پیشنهادی",
-            quote.recommended_price,
-            currency,
-            highlight=True,
-        )
-        render_amount_card(
-            f"سود خالص در قیمت پیشنهادی ({quote.recommended.actual_profit_pct:.1f}٪ از قیمت خرید)",
-            quote.recommended.profit,
-            currency,
-        )
-
-    if quote.status == "follow":
-        gap = abs(quote.gap_to_competitor or 0)
-        st.success(f"قیمت پیشنهادی {format_amount(gap, currency)} زیر رقیب است و از کف سود بالاتر می‌ماند.")
-        if quote.recommended_price > quote.target.sell_price:
-            st.info("رقیب گران‌تر از قیمت هدف شماست؛ می‌توانید بالاتر از سود هدف هم بفروشید.")
-    elif quote.status == "floor":
-        gap = quote.gap_to_competitor or 0
-        st.warning(
-            f"رقیب زیر کف سود شماست. قیمت کف پیشنهاد می‌شود که {format_amount(gap, currency)} "
-            "گران‌تر از رقیب است؛ دنبال قیمت رقیب نروید (یا کف را آگاهانه پایین بیاورید)."
-        )
-    else:
-        st.caption("قیمت رقیب را وارد کنید تا قیمت پیشنهادی نسبت به آن محاسبه شود؛ بدون آن، قیمت هدف نمایش داده می‌شود.")
+    q_cols = st.columns(2)
+    for q_col, basis in zip(q_cols, ("markup", "margin")):
+        quote = quotes[basis]
+        share = _basis_share_label(basis)
+        with q_col:
+            st.markdown(f"**مبنای {_basis_option_label(basis)}**")
+            render_amount_card(
+                f"قیمت کف (سود {quote.floor_profit_pct:g}٪ {share})",
+                quote.floor.sell_price,
+                currency,
+            )
+            if competitor:
+                render_amount_card("قیمت رقیب", competitor, currency)
+            render_amount_card(
+                "قیمت پیشنهادی",
+                quote.recommended_price,
+                currency,
+                highlight=True,
+            )
+            render_amount_card(
+                f"سود خالص در قیمت پیشنهادی "
+                f"({profit_pct_for_basis(quote.recommended, basis):.1f}٪ {share})",
+                quote.recommended.profit,
+                currency,
+            )
+            if quote.status == "follow":
+                gap = abs(quote.gap_to_competitor or 0)
+                st.success(
+                    f"قیمت پیشنهادی {format_amount(gap, currency)} زیر رقیب است و از کف سود بالاتر می‌ماند."
+                )
+                if quote.recommended_price > quote.target.sell_price:
+                    st.info("رقیب گران‌تر از قیمت هدف شماست؛ می‌توانید بالاتر از سود هدف هم بفروشید.")
+            elif quote.status == "floor":
+                gap = quote.gap_to_competitor or 0
+                st.warning(
+                    f"رقیب زیر کف سود شماست. قیمت کف پیشنهاد می‌شود که {format_amount(gap, currency)} "
+                    "گران‌تر از رقیب است؛ دنبال قیمت رقیب نروید (یا کف را آگاهانه پایین بیاورید)."
+                )
+            else:
+                st.caption(
+                    "قیمت رقیب را وارد کنید تا قیمت پیشنهادی نسبت به آن محاسبه شود؛ "
+                    "بدون آن، قیمت هدف نمایش داده می‌شود."
+                )
 
     st.subheader("سود در تعداد مختلف سفارش")
     st.caption(
@@ -587,6 +615,7 @@ def tab_calculator(store: SettingsStore) -> None:
                     "سود خالص سفارش": f"{r_q.profit:,.0f}",
                     "سود هر عدد": f"{r_q.profit / q:,.0f}",
                     "سود از قیمت خرید ٪": f"{r_q.actual_profit_pct:.1f}",
+                    "مارجین از قیمت فروش ٪": f"{r_q.margin_pct:.1f}",
                 }
             )
         st.dataframe(rows, use_container_width=True, hide_index=True)
@@ -605,47 +634,61 @@ def tab_calculator(store: SettingsStore) -> None:
         key=f"calc_bundle_qty_{platform_id}",
     )
     try:
-        bun = calculate_bundle(base_price, calc_settings, int(qty), currency=currency)
+        buns = {
+            basis: calculate_bundle(
+                base_price,
+                calc_settings,
+                int(qty),
+                currency=currency,
+                basis=basis,  # type: ignore[arg-type]
+            )
+            for basis in ("markup", "margin")
+        }
     except ValueError as exc:
         st.error(str(exc))
         return
 
-    b_left, b_right = st.columns(2)
-    with b_left:
-        render_amount_card(
-            f"مبلغ کل باندل ({bun.quantity} عددی)",
-            bun.bundle.sell_price,
-            currency,
-            highlight=True,
-        )
-        render_amount_card(
-            "قیمت هر عدد در باندل",
-            bun.unit_price_in_bundle,
-            currency,
-        )
-        render_text_card(
-            "کاهش قیمت هر عدد نسبت به فروش تکی",
-            f"{bun.saving_pct:.2f}٪",
-        )
-    with b_right:
-        render_amount_card(
-            "هزینه ارسال کل باندل (یک‌بار)",
-            bun.bundle.shipping,
-            currency,
-            badge=bun.bundle.shipping_badge,
-        )
-        render_amount_card(
-            f"سود خالص باندل ({bun.bundle.actual_profit_pct:.1f}٪ از قیمت خرید)",
-            bun.bundle.profit,
-            currency,
-        )
-        if bun.min_qty_for_max_shipping > 0:
-            render_text_card(
-                "حداقل تعداد در یک سفارش برای رسیدن به سقف ارسال",
-                f"{bun.min_qty_for_max_shipping} عدد",
+    b_cols = st.columns(2)
+    for b_col, basis in zip(b_cols, ("markup", "margin")):
+        bun = buns[basis]
+        share = _basis_share_label(basis)
+        with b_col:
+            st.markdown(f"**مبنای {_basis_option_label(basis)}**")
+            render_amount_card(
+                f"مبلغ کل باندل ({bun.quantity} عددی)",
+                bun.bundle.sell_price,
+                currency,
+                highlight=True,
             )
+            render_amount_card(
+                "قیمت هر عدد در باندل",
+                bun.unit_price_in_bundle,
+                currency,
+            )
+            render_text_card(
+                "کاهش قیمت هر عدد نسبت به فروش تکی",
+                f"{bun.saving_pct:.2f}٪",
+            )
+            render_amount_card(
+                "هزینه ارسال کل باندل (یک‌بار)",
+                bun.bundle.shipping,
+                currency,
+                badge=bun.bundle.shipping_badge,
+            )
+            render_amount_card(
+                f"سود خالص باندل ({profit_pct_for_basis(bun.bundle, basis):.1f}٪ {share})",
+                bun.bundle.profit,
+                currency,
+            )
+            if bun.min_qty_for_max_shipping > 0:
+                render_text_card(
+                    "حداقل تعداد در یک سفارش برای رسیدن به سقف ارسال",
+                    f"{bun.min_qty_for_max_shipping} عدد",
+                )
 
     with st.expander("جزئیات تنظیمات پلتفرم فعال"):
+        active_basis = str(active.get("profit_basis", "markup"))
+        active_share = _basis_share_label(active_basis)
         st.write(
             {
                 "پلتفرم": active["name"],
@@ -653,7 +696,8 @@ def tab_calculator(store: SettingsStore) -> None:
                 "هزینه زیرساخت": f"{active.get('infra_fee_pct', 0)}%",
                 "مالیات ارزش افزوده": f"{active.get('vat_pct', 0)}%"
                 + ("" if active.get("vat_on_infra", True) else " (فقط روی کمیسیون)"),
-                "سود هدف (از قیمت خرید)": f"{active['profit_pct']}%",
+                "مبنای سود پیش‌فرض": _basis_option_label(active_basis),
+                f"سود هدف ({active_share})": f"{active['profit_pct']}%",
                 "تخفیف خرید": f"{active['partner_discount_pct']}%",
                 "مارک‌آپ سایت": f"{active['site_markup_pct']}%",
                 "درصد ارسال": f"{active['shipping_pct']}%",
@@ -661,7 +705,7 @@ def tab_calculator(store: SettingsStore) -> None:
                 "سقف ارسال (تومان)": f"{active['shipping_ceiling_toman']:,.0f}",
                 "گرد کردن قیمت (تومان)": f"{active.get('rounding_toman', 1000):,.0f}",
                 "تعداد پیش‌فرض باندل": f"{active.get('bundle_quantity', 3)}",
-                "کف سود": f"{active.get('floor_profit_pct', 3)}%",
+                f"کف سود ({active_share})": f"{active.get('floor_profit_pct', 3)}%",
                 "گام زیر رقیب (تومان)": f"{active.get('competitor_step_toman', 1000):,.0f}",
             }
         )
@@ -700,13 +744,24 @@ def tab_batch(store: SettingsStore) -> None:
         )
     currency: Currency = "toman" if currency_label == "تومان" else "rial"
 
-    bundle_qty = st.number_input(
-        "تعداد در باندل",
-        min_value=1,
-        value=int(platform.get("bundle_quantity", 3)),
-        step=1,
-        key=f"batch_bundle_qty_{platform['id']}",
-    )
+    bq1, bq2 = st.columns(2)
+    with bq1:
+        bundle_qty = st.number_input(
+            "تعداد در باندل",
+            min_value=1,
+            value=int(platform.get("bundle_quantity", 3)),
+            step=1,
+            key=f"batch_bundle_qty_{platform['id']}",
+        )
+    with bq2:
+        batch_basis = st.selectbox(
+            "مبنای سود محاسبات",
+            ["markup", "margin"],
+            index=0 if platform.get("profit_basis", "markup") == "markup" else 1,
+            format_func=_basis_option_label,
+            key=f"batch_basis_{platform['id']}",
+            help="روی قیمت تکی، باندل و قیمت‌گذاری رقابتی همین فایل اعمال می‌شود.",
+        )
 
     uploaded = st.file_uploader(
         "آپلود فایل CSV یا Excel",
@@ -754,6 +809,7 @@ def tab_batch(store: SettingsStore) -> None:
                 base_price_column=base_col,
                 currency=currency,
                 bundle_quantity=int(bundle_qty),
+                basis=batch_basis,
             )
             st.session_state.batch_result = out
             st.success("محاسبه با موفقیت انجام شد.")
@@ -825,6 +881,12 @@ def tab_settings(store: SettingsStore) -> None:
         st.markdown(f"### ویرایش: {platform['name']}")
         with st.form(f"edit_form_{selected_id}"):
             name = st.text_input("نام", value=platform["name"])
+            profit_basis = st.selectbox(
+                "مبنای سود پیش‌فرض",
+                options=["markup", "margin"],
+                index=0 if platform.get("profit_basis", "markup") == "markup" else 1,
+                format_func=_basis_option_label,
+            )
             c1, c2 = st.columns(2)
             with c1:
                 platform_fee_pct = st.number_input(
@@ -851,7 +913,7 @@ def tab_settings(store: SettingsStore) -> None:
                     value=bool(platform.get("vat_on_infra", True)),
                 )
                 profit_pct = st.number_input(
-                    "سود هدف (٪ نسبت به قیمت خرید)",
+                    "سود هدف (٪ بر اساس مبنای سود)",
                     min_value=0.0,
                     value=float(platform["profit_pct"]),
                     step=0.5,
@@ -898,7 +960,7 @@ def tab_settings(store: SettingsStore) -> None:
                     step=1,
                 )
                 floor_profit_pct = st.number_input(
-                    "کف سود در قیمت‌گذاری رقابتی (٪ از قیمت خرید)",
+                    "کف سود در قیمت‌گذاری رقابتی (٪ بر اساس مبنای سود)",
                     min_value=0.0,
                     value=float(platform.get("floor_profit_pct", 3.0)),
                     step=0.5,
@@ -935,6 +997,7 @@ def tab_settings(store: SettingsStore) -> None:
                             "vat_pct": vat_pct,
                             "vat_on_infra": vat_on_infra,
                             "profit_pct": profit_pct,
+                            "profit_basis": profit_basis,
                             "partner_discount_pct": partner_discount_pct,
                             "site_markup_pct": site_markup_pct,
                             "shipping_pct": shipping_pct,
@@ -1100,8 +1163,16 @@ _STATUS_LABEL = {
 }
 
 
-def _show_status(prefix: str, status: str, profit: float, profit_pct: float, currency: Currency) -> None:
-    text = f"{prefix}: {_STATUS_LABEL[status]} — سود خالص {format_amount(profit, currency)} ({profit_pct:.1f}٪ از قیمت خرید)"
+def _show_status(
+    prefix: str,
+    status: str,
+    profit: float,
+    profit_pct: float,
+    currency: Currency,
+    *,
+    share: str = "از قیمت خرید",
+) -> None:
+    text = f"{prefix}: {_STATUS_LABEL[status]} — سود خالص {format_amount(profit, currency)} ({profit_pct:.1f}٪ {share})"
     if status == "loss":
         st.error("⛔ " + text)
     elif status == "breakeven":
@@ -1135,6 +1206,14 @@ def tab_blackfriday(store: SettingsStore) -> None:
     )
     buy_mode = mode == "قیمت خرید واقعی"
     cfg = {**active, "partner_discount_pct": 0.0} if buy_mode else dict(active)
+    basis = st.selectbox(
+        "مبنای سود",
+        options=["markup", "margin"],
+        index=0 if active.get("profit_basis", "markup") == "markup" else 1,
+        format_func=_basis_option_label,
+        key=f"bf_basis_{platform_id}",
+    )
+    share = _basis_share_label(basis)
 
     raw = st.text_input(
         f"{mode} ({currency_label})",
@@ -1159,12 +1238,12 @@ def tab_blackfriday(store: SettingsStore) -> None:
     c1, c2 = st.columns(2)
     with c1:
         profit_target = st.slider(
-            "سود هدف بلک‌فرایدی (٪ از قیمت خرید)",
+            f"سود هدف بلک‌فرایدی (٪ {share})",
             min_value=-10.0,
             max_value=25.0,
             value=default_profit,
             step=0.1,
-            key=f"bf_profit_{platform_id}",
+            key=f"bf_profit_{platform_id}_basis_{basis}",
         )
     with c2:
         band = st.number_input(
@@ -1174,7 +1253,7 @@ def tab_blackfriday(store: SettingsStore) -> None:
             value=1.0,
             step=0.5,
             key="bf_band",
-            help="سودی بین صفر و این درصد از قیمت خرید «سر‌به‌سر» حساب می‌شود.",
+            help=f"سودی بین صفر و این درصد {share} «سر‌به‌سر» حساب می‌شود.",
         )
     floor_pct = float(active.get("floor_profit_pct", 3.0))
 
@@ -1193,7 +1272,12 @@ def tab_blackfriday(store: SettingsStore) -> None:
     )
 
     try:
-        slider_quote = calculate_price(base_price, {**cfg, "profit_pct": profit_target}, currency=currency)
+        slider_quote = calculate_price(
+            base_price,
+            {**cfg, "profit_pct": profit_target},
+            currency=currency,
+            basis=basis,  # type: ignore[arg-type]
+        )
     except ValueError as exc:
         st.error(str(exc))
         return
@@ -1208,8 +1292,12 @@ def tab_blackfriday(store: SettingsStore) -> None:
         except ValueError:
             st.error("قیمت دستی نامعتبر است.")
 
-    result = calculate_price(base_price, cfg, currency=currency, fixed_sell_price=price)
-    be = calculate_price(base_price, {**cfg, "profit_pct": 0.0}, currency=currency)
+    result = calculate_price(
+        base_price, cfg, currency=currency, fixed_sell_price=price, basis=basis  # type: ignore[arg-type]
+    )
+    be = calculate_price(
+        base_price, {**cfg, "profit_pct": 0.0}, currency=currency, basis=basis  # type: ignore[arg-type]
+    )
 
     st.subheader("نتیجه")
     r1, r2 = st.columns(2)
@@ -1219,7 +1307,7 @@ def tab_blackfriday(store: SettingsStore) -> None:
         render_amount_card("قیمت سر‌به‌سر (سود صفر، سفارش تک‌عددی)", be.sell_price, currency)
     with r2:
         render_amount_card(
-            f"سود خالص هر عدد ({result.actual_profit_pct:.1f}٪ از قیمت خرید)",
+            f"سود خالص هر عدد ({profit_pct_for_basis(result, basis):.1f}٪ {share})",
             result.profit,
             currency,
         )
@@ -1242,14 +1330,28 @@ def tab_blackfriday(store: SettingsStore) -> None:
 
     # ---- warnings (single-unit order = worst case, typical order = realistic) ----
     typical = max(int(active.get("bundle_quantity", 3)), 1)
-    s1 = profit_status(result.profit, result.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
-    _show_status("سفارش ۱ عددی", s1, result.profit, result.actual_profit_pct, currency)
+    s1 = profit_status(
+        result.profit,
+        profit_pct_for_basis(result, basis),
+        breakeven_band_pct=band,
+        floor_pct=floor_pct,
+    )
+    _show_status(
+        "سفارش ۱ عددی", s1, result.profit, profit_pct_for_basis(result, basis), currency, share=share
+    )
     if typical > 1:
         rt = calculate_price(
-            base_price * typical, cfg, currency=currency, fixed_sell_price=result.sell_price * typical
+            base_price * typical,
+            cfg,
+            currency=currency,
+            fixed_sell_price=result.sell_price * typical,
+            basis=basis,  # type: ignore[arg-type]
         )
-        st_t = profit_status(rt.profit / typical, rt.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
-        _show_status(f"سفارش {typical} عددی", st_t, rt.profit / typical, rt.actual_profit_pct, currency)
+        st_pct = profit_pct_for_basis(rt, basis)
+        st_t = profit_status(rt.profit / typical, st_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+        _show_status(
+            f"سفارش {typical} عددی", st_t, rt.profit / typical, st_pct, currency, share=share
+        )
     min_q = min_profitable_quantity(base_price, cfg, result.sell_price, currency)
     if s1 == "loss":
         if min_q is None:
@@ -1274,11 +1376,16 @@ def tab_blackfriday(store: SettingsStore) -> None:
         brows = []
         first = None
         for q in bundle_qtys:
-            bq = calculate_bundle(base_price, bf_cfg, q, currency=currency)
+            bq = calculate_bundle(
+                base_price, bf_cfg, q, currency=currency, basis=basis  # type: ignore[arg-type]
+            )
             if first is None:
                 first = bq
             sb = profit_status(
-                bq.bundle.profit, bq.bundle.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct
+                bq.bundle.profit,
+                profit_pct_for_basis(bq.bundle, basis),
+                breakeven_band_pct=band,
+                floor_pct=floor_pct,
             )
             brows.append(
                 {
@@ -1288,7 +1395,7 @@ def tab_blackfriday(store: SettingsStore) -> None:
                     "تخفیف نسبت به قیمت تکی ٪": f"{bq.saving_pct:.1f}",
                     "هزینه ارسال": f"{bq.bundle.shipping:,.0f}",
                     "سود خالص باندل": f"{bq.bundle.profit:,.0f}",
-                    "سود ٪": f"{bq.bundle.actual_profit_pct:.1f}",
+                    f"سود ٪ {share}": f"{profit_pct_for_basis(bq.bundle, basis):.1f}",
                     "وضعیت": _STATUS_LABEL[sb],
                 }
             )
@@ -1305,7 +1412,8 @@ def tab_blackfriday(store: SettingsStore) -> None:
             render_amount_card("قیمت هر عدد در باندل", first.unit_price_in_bundle, currency)
         st.dataframe(brows, use_container_width=True, hide_index=True)
         st.caption(
-            f"قیمت باندل با سود هدف اسلایدر ({profit_target:g}٪) حساب می‌شود. ارسال فقط یک‌بار برای کل سفارش گرفته می‌شود."
+            f"قیمت باندل با سود هدف اسلایدر ({profit_target:g}٪ {share}) حساب می‌شود. "
+            "ارسال فقط یک‌بار برای کل سفارش گرفته می‌شود."
         )
         for row, q in zip(brows, bundle_qtys):
             if row["وضعیت"] == "ضرر":
@@ -1317,14 +1425,21 @@ def tab_blackfriday(store: SettingsStore) -> None:
     st.subheader("سناریوهای سود")
     rows = []
     for pct in (15, 12, 10, 8, 6, 5, 4, 3, 2, 1, 0, -1, -2, -3, -5):
-        sc = calculate_price(base_price, {**cfg, "profit_pct": float(pct)}, currency=currency)
-        status = profit_status(sc.profit, sc.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+        sc = calculate_price(
+            base_price,
+            {**cfg, "profit_pct": float(pct)},
+            currency=currency,
+            basis=basis,  # type: ignore[arg-type]
+        )
+        status = profit_status(
+            sc.profit, profit_pct_for_basis(sc, basis), breakeven_band_pct=band, floor_pct=floor_pct
+        )
         rows.append(
             {
                 "سود هدف ٪": pct,
                 "قیمت فروش": f"{sc.sell_price:,.0f}",
                 "سود هر عدد": f"{sc.profit:,.0f}",
-                "سود واقعی ٪": f"{sc.actual_profit_pct:.1f}",
+                f"سود واقعی ٪ {share}": f"{profit_pct_for_basis(sc, basis):.1f}",
                 "وضعیت": _STATUS_LABEL[status],
             }
         )
@@ -1337,15 +1452,23 @@ def tab_blackfriday(store: SettingsStore) -> None:
     quantities = sorted({1, 2, 3, 5, 10, typical})
     qrows = []
     for q in quantities:
-        rq = calculate_price(base_price * q, cfg, currency=currency, fixed_sell_price=result.sell_price * q)
-        sq = profit_status(rq.profit, rq.actual_profit_pct, breakeven_band_pct=band, floor_pct=floor_pct)
+        rq = calculate_price(
+            base_price * q,
+            cfg,
+            currency=currency,
+            fixed_sell_price=result.sell_price * q,
+            basis=basis,  # type: ignore[arg-type]
+        )
+        sq = profit_status(
+            rq.profit, profit_pct_for_basis(rq, basis), breakeven_band_pct=band, floor_pct=floor_pct
+        )
         qrows.append(
             {
                 "تعداد در سفارش": q,
                 "هزینه ارسال": f"{rq.shipping:,.0f}",
                 "سود خالص سفارش": f"{rq.profit:,.0f}",
                 "سود هر عدد": f"{rq.profit / q:,.0f}",
-                "سود از قیمت خرید ٪": f"{rq.actual_profit_pct:.1f}",
+                f"سود {share} ٪": f"{profit_pct_for_basis(rq, basis):.1f}",
                 "وضعیت": _STATUS_LABEL[sq],
             }
         )
@@ -1783,17 +1906,20 @@ def _manual_price_warnings(
             snap_channel, rates, product.category, product.buy_price_pct_off
         )
         if settings is not None:
+            snap_basis = str(snap_channel.get("profit_basis", "markup"))
             breakdown = calculate_price(
                 product.list_price,
                 settings,
                 currency="toman",
                 fixed_sell_price=product.final_price_snappshop,
+                basis=snap_basis,  # type: ignore[arg-type]
             )
             floor_pct = float(snap_channel.get("floor_profit_pct", 3.0))
-            if breakdown.actual_profit_pct < floor_pct:
+            snap_profit_pct = profit_pct_for_basis(breakdown, snap_basis)
+            if snap_profit_pct < floor_pct:
                 warnings.append(
-                    f"اسنپ‌شاپ: سود این قیمت {breakdown.actual_profit_pct:.1f}٪ است "
-                    f"و از کف {floor_pct:g}٪ کمتر است."
+                    f"اسنپ‌شاپ: سود این قیمت {snap_profit_pct:.1f}٪ "
+                    f"{_basis_share_label(snap_basis)} است و از کف {floor_pct:g}٪ کمتر است."
                 )
 
     site_channel = channels["site"]
@@ -1820,9 +1946,14 @@ def _manual_price_warnings(
                 free_shipping=False,
             )
             floor_pct = float(site_channel.get("floor_profit_pct", 3.0))
-            if result.profit_pct_of_buy < floor_pct:
+            site_basis = str(site_channel.get("profit_basis", "markup"))
+            site_profit_pct = (
+                result.profit_pct_of_sell if site_basis == "margin" else result.profit_pct_of_buy
+            )
+            if site_profit_pct < floor_pct:
                 warnings.append(
-                    f"سایت: سود {result.profit_pct_of_buy:.1f}٪ زیر کف {floor_pct:g}٪ است."
+                    f"سایت: سود {site_profit_pct:.1f}٪ {_basis_share_label(site_basis)} "
+                    f"زیر کف {floor_pct:g}٪ است."
                 )
 
     return warnings

@@ -20,6 +20,7 @@ from services.calculator import (  # noqa: E402
     calculate_price,
     list_price_for_discount,
     min_profitable_quantity,
+    profit_pct_for_basis,
     profit_status,
 )
 from services.report import add_profit, compare_with_settings, parse_settlement_report  # noqa: E402
@@ -300,6 +301,108 @@ def test_margin_basis_hits_target_margin():
     mg = calculate_price(1_340_000, cfg, "toman", basis="margin")
     assert mg.sell_price > mk.sell_price
     assert abs(mg.margin_pct - 10.0) < 0.1
+
+
+def test_bundle_margin_basis_hits_target_margin():
+    cfg = {**SNAPP, "vat_pct": 10, "partner_discount_pct": 10, "profit_pct": 10.0}
+    mk = calculate_bundle(1_340_000, cfg, 3, "toman")
+    mg = calculate_bundle(1_340_000, cfg, 3, "toman", basis="margin")
+    assert mk.basis == "markup" and mg.basis == "margin"
+    assert mg.bundle.sell_price > mk.bundle.sell_price
+    assert abs(mg.bundle.margin_pct - 10.0) < 0.1
+    assert abs(mg.single.margin_pct - 10.0) < 0.1
+    # shipping is paid once for the whole order
+    assert mg.bundle.shipping <= mg.bundle.sell_price * 0.07 + 1e-6
+    one = calculate_bundle(1_340_000, cfg, 1, "toman", basis="margin")
+    assert one.bundle_price == one.single.sell_price
+    assert abs(one.saving_pct) < 1e-9
+
+
+def test_competitive_margin_basis():
+    cfg = {
+        **SNAPP,
+        "vat_pct": 10,
+        "partner_discount_pct": 10,
+        "floor_profit_pct": 3,
+        "competitor_step_toman": 1000,
+    }
+    mk = calculate_competitive_price(1_340_000, cfg, None, currency="toman")
+    mg = calculate_competitive_price(1_340_000, cfg, None, currency="toman", basis="margin")
+    assert mg.basis == "margin" and mg.status == "no_competitor"
+    assert abs(mg.recommended.margin_pct - 10.0) < 0.1
+    # 3% of selling price is stricter than 3% of buy price
+    assert mg.floor.sell_price > mk.floor.sell_price
+    comp = mg.floor.sell_price + 50_000
+    follow = calculate_competitive_price(
+        1_340_000, cfg, comp, floor_profit_pct=3, currency="toman", basis="margin"
+    )
+    assert follow.status == "follow"
+    assert follow.recommended_price < comp
+    assert follow.recommended.margin_pct >= 3.0 - 1e-6
+    below = calculate_competitive_price(
+        1_340_000, cfg, mg.floor.sell_price - 1000, floor_profit_pct=3, currency="toman", basis="margin"
+    )
+    assert below.status == "floor" and below.recommended_price == below.floor.sell_price
+
+
+def test_batch_margin_basis_columns_and_floor():
+    df = pd.DataFrame(
+        {"قیمت لیست": [1_340_000], "قیمت رقیب": [2_500_000], "کف حاشیه (%)": [3]}
+    )
+    cfg = {
+        **SNAPP,
+        "vat_pct": 10,
+        "partner_discount_pct": 10,
+        "profit_pct": 10.0,
+        "profit_basis": "margin",
+    }
+    out = process_dataframe(df, cfg, base_price_column="قیمت لیست", currency="toman")
+    assert "درصد سود از قیمت فروش" in out.columns
+    assert round(float(out.loc[0, "درصد سود از قیمت فروش"]), 1) == 10.0
+    mg = calculate_bundle(1_340_000, cfg, 3, "toman", basis="margin")
+    assert out.loc[0, "قیمت کل باندل"] == mg.bundle.sell_price
+    quote = calculate_competitive_price(
+        1_340_000, cfg, 2_500_000, floor_profit_pct=3, currency="toman", basis="margin"
+    )
+    assert out.loc[0, "قیمت کف"] == quote.floor.sell_price
+    assert out.loc[0, "قیمت پیشنهادی"] == quote.recommended_price
+    out_mk = process_dataframe(
+        df, cfg, base_price_column="قیمت لیست", currency="toman", basis="markup"
+    )
+    assert "درصد سود از قیمت خرید" in out_mk.columns
+    assert out_mk.loc[0, "قیمت فروش در پلتفرم"] < out.loc[0, "قیمت فروش در پلتفرم"]
+
+
+def test_profit_pct_for_basis_helper():
+    r = calculate_price(
+        1_340_000,
+        {**SNAPP, "vat_pct": 10, "partner_discount_pct": 10, "profit_pct": 10},
+        "toman",
+        basis="margin",
+    )
+    assert abs(profit_pct_for_basis(r, "margin") - r.margin_pct) < 1e-12
+    assert abs(profit_pct_for_basis(r, "markup") - r.actual_profit_pct) < 1e-12
+
+
+def test_settings_profit_basis_default_and_validation():
+    import tempfile
+
+    from services.settings import SettingsStore
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = SettingsStore(Path(tmp) / "platforms.json")
+        platform = store.get_platform("snappshop")
+        assert platform and platform["profit_basis"] == "markup"
+        saved = store.upsert_platform(
+            {"id": "snappshop", "name": "اسنپ", "profit_basis": "margin"}
+        )
+        assert saved["profit_basis"] == "margin"
+        try:
+            store.upsert_platform({"id": "snappshop", "name": "اسنپ", "profit_basis": "bad"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("bad profit_basis accepted")
 
 
 if __name__ == "__main__":
