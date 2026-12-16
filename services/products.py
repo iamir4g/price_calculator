@@ -19,7 +19,7 @@ class Product:
     code: str  # manufacturer code (3-6 digits), may be empty or duplicate
     title: str
     color: str
-    category: str = "lamp-string"  # for now, all from the same PDF
+    category: str = "lamp-string-lights"  # for now, all from the same PDF
     list_price: float = 0.0
     buy_price_pct_off: float = 7.0  # 7% off list by default
     final_price_snappshop: float = 0.0  # calculated / manual

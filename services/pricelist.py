@@ -26,8 +26,9 @@ def _clean(text: Any) -> str:
 
 
 def _visual_to_logical(text: str) -> str:
-    """The PDF stores the whole cell in visual order; one full reversal restores it."""
+    """Reverse the visual-order cell, then restore embedded LTR runs (digits/Latin)."""
     s = unicodedata.normalize("NFKC", _clean(text)[::-1]).translate(_FA_FIX)
+    s = re.sub(r"[A-Za-z0-9]+(?:\.[0-9]+)?", lambda m: m.group(0)[::-1], s)
     return re.sub(r"\s+", " ", s).strip()
 
 
