@@ -210,10 +210,16 @@ def inject_rtl() -> None:
     )
 
 
-def get_store() -> SettingsStore:
-    if "settings_store" not in st.session_state:
-        st.session_state.settings_store = SettingsStore()
-    return st.session_state.settings_store
+def get_store(shops_store: ShopsStore) -> SettingsStore:
+    """Load platform settings for the active shop (each shop has its own file)."""
+    shop = shops_store.get_active_shop()
+    if shop is None:
+        raise ValueError("هیچ فروشگاهی تعریف نشده است.")
+    data_dir = shops_store.ensure_shop_files(shop.id)
+    cache_key = f"settings_store::{shop.id}"
+    if cache_key not in st.session_state:
+        st.session_state[cache_key] = SettingsStore(data_dir / "platforms.json")
+    return st.session_state[cache_key]
 
 
 def get_shops_store() -> ShopsStore:
@@ -918,11 +924,15 @@ def tab_batch(store: SettingsStore) -> None:
         )
 
 
-def tab_settings(store: SettingsStore) -> None:
+def tab_settings(store: SettingsStore, shop_name: str = "") -> None:
     platforms = store.list_platforms()
     names = {p["id"]: p["name"] for p in platforms}
 
     st.subheader("مدیریت پلتفرم‌ها")
+    if shop_name:
+        st.caption(
+            f"این تنظیمات مخصوص کسب‌وکار «{shop_name}» است و با تغییر کسب‌وکار فعال عوض می‌شود."
+        )
     left, right = st.columns([1, 2])
 
     with left:
@@ -1941,7 +1951,7 @@ def _shop_context(shops_store: ShopsStore):
     shop = shops_store.get_active_shop()
     if shop is None:
         raise ValueError("هیچ فروشگاهی تعریف نشده است.")
-    data_dir = shops_store.shop_data_path(shop.id)
+    data_dir = shops_store.ensure_shop_files(shop.id)
     products_store = ProductsStore(data_dir / "products.csv")
     channels_store = ChannelsStore(data_dir)
     rates_path = data_dir / "category_rates.json"
@@ -2862,9 +2872,103 @@ def tab_catalog(shops_store: ShopsStore) -> None:
         tab_catalog_help()
 
 
+def _render_shop_management(shops_store: ShopsStore) -> None:
+    """Sidebar controls to create, rename and delete businesses/shops."""
+    shops = shops_store.list_shops()
+    active_shop = shops_store.get_active_shop()
+    if active_shop is None:
+        return
+
+    copy_mode = "کپی از کسب‌وکار فعلی"
+    blank_mode = "شروع خالی (پیش‌فرض‌های استاندارد)"
+
+    with st.expander("مدیریت کسب‌وکارها", expanded=False):
+        st.markdown("**افزودن کسب‌وکار جدید**")
+        st.caption(
+            "هر کسب‌وکار کاتالوگ، کانال‌ها، نرخ دسته‌ها و تنظیمات پلتفرم‌های جداگانه دارد."
+        )
+        with st.form("create_shop_form"):
+            new_name = st.text_input("نام کسب‌وکار", key="new_shop_name")
+            new_brand = st.text_input("برند (اختیاری)", key="new_shop_brand")
+            source_mode = st.radio(
+                "ستاپ اولیه",
+                [copy_mode, blank_mode],
+                key="new_shop_mode",
+            )
+            copy_catalog = st.checkbox(
+                "کاتالوگ محصولات هم کپی شود (فقط در حالت کپی)",
+                value=True,
+                key="new_shop_copy_catalog",
+            )
+            create_submitted = st.form_submit_button("ساخت کسب‌وکار")
+
+        if create_submitted:
+            try:
+                created = shops_store.create_shop(
+                    name=new_name,
+                    brand=new_brand,
+                    source_shop_id=active_shop.id if source_mode == copy_mode else None,
+                    copy_catalog=copy_catalog,
+                )
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state.pop("shop_selector", None)
+                st.session_state["_shop_flash"] = f"کسب‌وکار «{created.name}» ساخته شد."
+                st.rerun()
+
+        st.divider()
+        st.markdown(f"**ویرایش «{active_shop.name}»**")
+        with st.form(f"edit_shop_form_{active_shop.id}"):
+            edit_name = st.text_input(
+                "نام کسب‌وکار",
+                value=active_shop.name,
+                key=f"edit_shop_name_{active_shop.id}",
+            )
+            edit_brand = st.text_input(
+                "برند",
+                value=active_shop.brand,
+                key=f"edit_shop_brand_{active_shop.id}",
+            )
+            edit_submitted = st.form_submit_button("ذخیره اطلاعات کسب‌وکار")
+        if edit_submitted:
+            try:
+                shops_store.update_shop_details(active_shop.id, edit_name, edit_brand)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                st.session_state.pop("shop_selector", None)
+                st.session_state["_shop_flash"] = "اطلاعات کسب‌وکار ذخیره شد."
+                st.rerun()
+
+        st.divider()
+        st.markdown("**حذف کسب‌وکار فعلی**")
+        if len(shops) <= 1:
+            st.caption("حداقل یک کسب‌وکار باید باقی بماند.")
+        else:
+            confirm_delete = st.checkbox(
+                "از حذف این کسب‌وکار و همه داده‌هایش مطمئنم.",
+                key=f"delete_shop_confirm_{active_shop.id}",
+            )
+            if st.button(
+                "حذف کسب‌وکار فعلی",
+                disabled=not confirm_delete,
+                key=f"delete_shop_button_{active_shop.id}",
+            ):
+                try:
+                    deleted_id = active_shop.id
+                    shops_store.delete_shop(deleted_id)
+                except ValueError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state.pop("shop_selector", None)
+                    st.session_state.pop(f"settings_store::{deleted_id}", None)
+                    st.session_state["_shop_flash"] = "کسب‌وکار حذف شد."
+                    st.rerun()
+
+
 def main() -> None:
     inject_rtl()
-    store = get_store()
     shops_store = get_shops_store()
 
     st.title("ماشین‌حساب قیمت محصول")
@@ -2875,7 +2979,12 @@ def main() -> None:
 
     shops = shops_store.list_shops()
     if shops:
-        labels = {shop["name"]: shop["id"] for shop in shops}
+        labels: dict[str, str] = {}
+        for shop in shops:
+            label = shop["name"]
+            if label in labels:
+                label = f"{shop['name']} ({shop['id']})"
+            labels[label] = shop["id"]
         active_id = shops_store.data.get("active_shop_id")
         default_label = next(
             (name for name, sid in labels.items() if sid == active_id),
@@ -2884,10 +2993,21 @@ def main() -> None:
         with st.sidebar:
             st.markdown("### فروشگاه فعال")
             selected_label = st.selectbox(
-                "فروشگاه", list(labels), index=list(labels).index(default_label), key="shop_selector"
+                "فروشگاه",
+                list(labels),
+                index=list(labels).index(default_label),
+                key="shop_selector",
             )
-        if labels[selected_label] != active_id:
-            shops_store.set_active_shop(labels[selected_label])
+            if labels[selected_label] != active_id:
+                shops_store.set_active_shop(labels[selected_label])
+            flash = st.session_state.pop("_shop_flash", None)
+            if flash:
+                st.success(flash)
+            _render_shop_management(shops_store)
+
+    store = get_store(shops_store)
+    active_shop = shops_store.get_active_shop()
+    shop_name = active_shop.name if active_shop else ""
 
     tab1, tab_catalog_tab, tab2, tab5, tab4, tab3, tab6 = st.tabs(
         [
@@ -2911,7 +3031,7 @@ def main() -> None:
     with tab4:
         tab_report(store)
     with tab3:
-        tab_settings(store)
+        tab_settings(store, shop_name)
     with tab6:
         tab_monthly(store)
 

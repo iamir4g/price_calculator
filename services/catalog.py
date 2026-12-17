@@ -20,6 +20,37 @@ from services.products import Product
 from services.site_pricing import SitePriceQuote, quote_site_price
 
 
+DEFAULT_CATEGORY_NAMES: dict[str, str] = {
+    "digital-battery": "دیجیتال و باتری",
+    "charger": "شارژر",
+    "audio-video-cable": "کابل صوتی و تصویری",
+    "night-lamp": "چراغ شب",
+    "lighting-accessories": "لوازم روشنایی",
+    "lamp-string-lights": "لامپ و ریسه‌های روشنایی",
+    "power-strip": "پریز و فیش",
+    "fan": "فن",
+    "screwdriver-tester": "پیچ‌گوشتی و آزمایشگر",
+    "tool-box-bag": "جعبه ابزار و کیف",
+    "flashlight": "چراغ قوی",
+    "wall-ceiling-light": "چراغ دیواری و سقفی",
+}
+
+DEFAULT_CATEGORY_RATES: dict[str, dict[str, dict[str, float]]] = {
+    "digital-battery": {"snappshop": {"commission_pct": 5.5, "infra_pct": 2.2}},
+    "charger": {"snappshop": {"commission_pct": 5.0, "infra_pct": 2.0}},
+    "audio-video-cable": {"snappshop": {"commission_pct": 5.5, "infra_pct": 2.0}},
+    "night-lamp": {"snappshop": {"commission_pct": 11.0, "infra_pct": 0.6}},
+    "lighting-accessories": {"snappshop": {"commission_pct": 9.0, "infra_pct": 0.6}},
+    "lamp-string-lights": {"snappshop": {"commission_pct": 9.0, "infra_pct": 0.6}},
+    "power-strip": {"snappshop": {"commission_pct": 9.0, "infra_pct": 0.7}},
+    "fan": {"snappshop": {"commission_pct": 5.5, "infra_pct": 0.6}},
+    "screwdriver-tester": {"snappshop": {"commission_pct": 6.0, "infra_pct": 1.0}},
+    "tool-box-bag": {"snappshop": {"commission_pct": 6.0, "infra_pct": 0.8}},
+    "flashlight": {"snappshop": {"commission_pct": 9.5, "infra_pct": 1.3}},
+    "wall-ceiling-light": {"snappshop": {"commission_pct": 10.0, "infra_pct": 1.0}},
+}
+
+
 @dataclass(frozen=True)
 class ChannelQuote:
     """Result of pricing one product for one channel."""
@@ -66,6 +97,15 @@ def save_category_rates(
     payload = {"categories": categories}
     Path(path).write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def seed_category_rates(path: str | Path) -> None:
+    """Create a category-rates file with the standard defaults."""
+    save_category_rates(
+        path,
+        {cid: {ch: dict(rate) for ch, rate in channels.items()} for cid, channels in DEFAULT_CATEGORY_RATES.items()},
+        DEFAULT_CATEGORY_NAMES,
     )
 
 

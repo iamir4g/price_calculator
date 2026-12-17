@@ -1,0 +1,65 @@
+{
+  "active_platform_id": "snappshop",
+  "platforms": [
+    {
+      "platform_fee_pct": 10.0,
+      "infra_fee_pct": 0.7,
+      "vat_pct": 10.0,
+      "vat_on_infra": true,
+      "profit_pct": 11.0,
+      "partner_discount_pct": 5.0,
+      "site_markup_pct": 10.0,
+      "shipping_pct": 7.0,
+      "shipping_floor_toman": 30000.0,
+      "shipping_ceiling_toman": 190000.0,
+      "rounding_toman": 1000.0,
+      "bundle_quantity": 3,
+      "floor_profit_pct": 3.0,
+      "competitor_step_toman": 1000.0,
+      "default_currency": "toman",
+      "id": "snappshop",
+      "name": "اسنپ شاپ",
+      "profit_basis": "markup",
+      "pro_fee_enabled": true,
+      "pro_order_share_pct": 30.0,
+      "pro_fee_tiers": [
+        {
+          "max_toman": 250000.0,
+          "fee_toman": 8000.0
+        },
+        {
+          "max_toman": 450000.0,
+          "fee_toman": 19500.0
+        },
+        {
+          "max_toman": 1200000.0,
+          "fee_toman": 23500.0
+        },
+        {
+          "max_toman": null,
+          "fee_toman": 27000.0
+        }
+      ]
+    },
+    {
+      "platform_fee_pct": 9.0,
+      "infra_fee_pct": 0.6,
+      "vat_pct": 10.0,
+      "vat_on_infra": true,
+      "profit_pct": 10.0,
+      "partner_discount_pct": 10.0,
+      "site_markup_pct": 10.0,
+      "shipping_pct": 7.0,
+      "shipping_floor_toman": 30000,
+      "shipping_ceiling_toman": 190000,
+      "rounding_toman": 1000,
+      "bundle_quantity": 3,
+      "floor_profit_pct": 3.0,
+      "competitor_step_toman": 1000,
+      "default_currency": "toman",
+      "id": "digikala",
+      "name": "دیجی کالا",
+      "profit_basis": "markup"
+    }
+  ]
+}
