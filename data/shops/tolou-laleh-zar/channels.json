@@ -15,7 +15,27 @@
       "ready": true,
       "payment_methods": [],
       "vat_pct": 10.0,
-      "floor_profit_pct": 3.0
+      "floor_profit_pct": 3.0,
+      "pro_fee_enabled": true,
+      "pro_order_share_pct": 30.0,
+      "pro_fee_tiers": [
+        {
+          "max_toman": 250000.0,
+          "fee_toman": 8000.0
+        },
+        {
+          "max_toman": 450000.0,
+          "fee_toman": 19500.0
+        },
+        {
+          "max_toman": 1200000.0,
+          "fee_toman": 23500.0
+        },
+        {
+          "max_toman": null,
+          "fee_toman": 27000.0
+        }
+      ]
     },
     {
       "id": "digikala",

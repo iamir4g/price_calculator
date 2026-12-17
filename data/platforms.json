@@ -18,7 +18,28 @@
       "competitor_step_toman": 1000.0,
       "default_currency": "toman",
       "id": "snappshop",
-      "name": "اسنپ شاپ"
+      "name": "اسنپ شاپ",
+      "profit_basis": "markup",
+      "pro_fee_enabled": true,
+      "pro_order_share_pct": 30.0,
+      "pro_fee_tiers": [
+        {
+          "max_toman": 250000.0,
+          "fee_toman": 8000.0
+        },
+        {
+          "max_toman": 450000.0,
+          "fee_toman": 19500.0
+        },
+        {
+          "max_toman": 1200000.0,
+          "fee_toman": 23500.0
+        },
+        {
+          "max_toman": null,
+          "fee_toman": 27000.0
+        }
+      ]
     },
     {
       "platform_fee_pct": 9.0,
@@ -37,7 +58,8 @@
       "competitor_step_toman": 1000,
       "default_currency": "toman",
       "id": "digikala",
-      "name": "دیجی کالا"
+      "name": "دیجی کالا",
+      "profit_basis": "markup"
     }
   ]
 }

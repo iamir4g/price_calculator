@@ -13,6 +13,12 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from services.calculator import (
+    DEFAULT_PRO_ORDER_SHARE_PCT,
+    default_pro_fee_tiers,
+    normalize_pro_fee_tiers,
+)
+
 # Project root: services/ -> parent
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SETTINGS_PATH = PROJECT_ROOT / "data" / "platforms.json"
@@ -33,6 +39,9 @@ DEFAULT_PLATFORM_TEMPLATE: dict[str, Any] = {
     "bundle_quantity": 3,  # default number of units in a bundle
     "floor_profit_pct": 3.0,  # lowest profit (% of buy price) you accept when chasing a competitor
     "competitor_step_toman": 1000,  # how far below the competitor price to sit
+    "pro_fee_enabled": False,  # Snapp Pro order fee (enabled for Snappshop)
+    "pro_order_share_pct": DEFAULT_PRO_ORDER_SHARE_PCT,  # expected share of Pro orders
+    "pro_fee_tiers": default_pro_fee_tiers(),  # fixed fee per Pro order by order value
     "default_currency": "toman",
 }
 
@@ -54,6 +63,9 @@ REQUIRED_FIELDS = (
     "bundle_quantity",
     "floor_profit_pct",
     "competitor_step_toman",
+    "pro_fee_enabled",
+    "pro_order_share_pct",
+    "pro_fee_tiers",
     "default_currency",
 )
 
@@ -76,6 +88,23 @@ def _ensure_defaults(data: dict[str, Any]) -> dict[str, Any]:
             platform["id"] = _slugify(str(platform.get("name", "platform")))
         if platform.get("default_currency") not in ("rial", "toman"):
             platform["default_currency"] = "toman"
+        # Existing Snappshop profile created before the Pro fee rollout.
+        if "pro_fee_enabled" not in item and platform.get("id") == "snappshop":
+            platform["pro_fee_enabled"] = True
+        platform["pro_fee_enabled"] = bool(platform.get("pro_fee_enabled", False))
+        try:
+            share = float(
+                platform.get("pro_order_share_pct", DEFAULT_PRO_ORDER_SHARE_PCT)
+            )
+        except (TypeError, ValueError):
+            share = DEFAULT_PRO_ORDER_SHARE_PCT
+        platform["pro_order_share_pct"] = min(max(share, 0.0), 100.0)
+        try:
+            platform["pro_fee_tiers"] = normalize_pro_fee_tiers(
+                platform.get("pro_fee_tiers")
+            )
+        except ValueError:
+            platform["pro_fee_tiers"] = default_pro_fee_tiers()
         normalized.append(platform)
 
     active = data.get("active_platform_id")
@@ -104,11 +133,13 @@ class SettingsStore:
                     "id": "snappshop",
                     "name": "اسنپ شاپ",
                     **DEFAULT_PLATFORM_TEMPLATE,
+                    "pro_fee_enabled": True,
                 },
                 {
                     "id": "digikala",
                     "name": "دیجی کالا",
                     **DEFAULT_PLATFORM_TEMPLATE,
+                    "pro_fee_enabled": False,
                 },
             ],
         }
@@ -180,6 +211,15 @@ class SettingsStore:
             raise ValueError("واحد پول باید rial یا toman باشد.")
         if payload["profit_basis"] not in ("markup", "margin"):
             raise ValueError("مبنای سود باید markup یا margin باشد.")
+        payload["pro_fee_enabled"] = bool(payload.get("pro_fee_enabled", False))
+        try:
+            pro_share = float(payload.get("pro_order_share_pct", DEFAULT_PRO_ORDER_SHARE_PCT))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("سهم سفارش‌های اسنپ پرو نامعتبر است.") from exc
+        if not 0.0 <= pro_share <= 100.0:
+            raise ValueError("سهم سفارش‌های اسنپ پرو باید بین ۰ تا ۱۰۰ درصد باشد.")
+        payload["pro_order_share_pct"] = pro_share
+        payload["pro_fee_tiers"] = normalize_pro_fee_tiers(payload.get("pro_fee_tiers"))
 
         for key in (
             "platform_fee_pct",

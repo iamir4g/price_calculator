@@ -14,6 +14,7 @@ from services.catalog import (
     site_quotes,
     snappshop_quote,
 )
+from services.calculator import default_pro_fee_tiers
 from services.products import Product
 
 SNAPP_CHANNEL = {
@@ -100,6 +101,21 @@ def test_missing_category_rate_blocks_price():
     quote = snappshop_quote(_product(category="unknown"), SNAPP_CHANNEL, RATES)
     assert quote.status == "no_rate"
     assert quote.price is None
+
+
+def test_snappshop_pro_fee_changes_catalog_price():
+    plain = snappshop_quote(_product(), SNAPP_CHANNEL, RATES)
+    pro_channel = {
+        **SNAPP_CHANNEL,
+        "pro_fee_enabled": True,
+        "pro_order_share_pct": 30.0,
+        "pro_fee_tiers": default_pro_fee_tiers(),
+    }
+    pro = snappshop_quote(_product(), pro_channel, RATES)
+    assert pro.status == "ready" and pro.breakdown is not None
+    assert pro.price > plain.price
+    assert pro.breakdown.pro_fee_full > 0
+    assert pro.breakdown.pro_fee < pro.breakdown.pro_fee_full
 
 
 def test_digikala_stays_not_configured():

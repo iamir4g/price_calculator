@@ -96,6 +96,9 @@ def channel_settings(
         "shipping_floor_toman": float(channel.get("shipping_floor_toman", 0.0)),
         "shipping_ceiling_toman": float(channel.get("shipping_ceiling_toman", 0.0)),
         "rounding_toman": float(channel.get("rounding_toman", 1000.0)),
+        "pro_fee_enabled": bool(channel.get("pro_fee_enabled", False)),
+        "pro_order_share_pct": float(channel.get("pro_order_share_pct", 30.0)),
+        "pro_fee_tiers": channel.get("pro_fee_tiers"),
         "default_currency": "toman",
     }
 

@@ -315,6 +315,82 @@ def _basis_option_label(basis: str) -> str:
     return "مارجین (٪ فروش)" if basis == "margin" else "مارک‌آپ (٪ خرید)"
 
 
+_PRO_TIER_MAX_COL = "سقف مبلغ سفارش (تومان)"
+_PRO_TIER_FEE_COL = "هزینه هر سفارش پرو (تومان)"
+
+
+def _pro_tiers_editor_frame(tiers: Any) -> pd.DataFrame:
+    rows = []
+    for tier in tiers or []:
+        max_t = tier.get("max_toman")
+        rows.append(
+            {
+                _PRO_TIER_MAX_COL: None if max_t is None else float(max_t),
+                _PRO_TIER_FEE_COL: float(tier.get("fee_toman", 0.0)),
+            }
+        )
+    return pd.DataFrame(rows, columns=[_PRO_TIER_MAX_COL, _PRO_TIER_FEE_COL])
+
+
+def _parse_pro_tiers_editor(frame: pd.DataFrame) -> list[dict[str, float | None]]:
+    tiers: list[dict[str, float | None]] = []
+    for _, row in frame.iterrows():
+        fee_value = row.get(_PRO_TIER_FEE_COL)
+        if pd.isna(fee_value):
+            continue
+        max_value = row.get(_PRO_TIER_MAX_COL)
+        tiers.append(
+            {
+                "max_toman": None if pd.isna(max_value) else float(max_value),
+                "fee_toman": float(fee_value),
+            }
+        )
+    return tiers
+
+
+def _pro_tiers_editor(prefix: str, tiers: Any) -> pd.DataFrame:
+    st.caption(
+        "ردیف آخر را بدون سقف (خالی) بگذارید تا سفارش‌های بزرگ‌تر از آخرین مرز هم پوشش داده شوند."
+    )
+    return st.data_editor(
+        _pro_tiers_editor_frame(tiers),
+        hide_index=True,
+        use_container_width=True,
+        num_rows="fixed",
+        column_config={
+            _PRO_TIER_MAX_COL: st.column_config.NumberColumn(
+                "سقف مبلغ سفارش (تومان)",
+                min_value=0.0,
+                step=10_000.0,
+                format="%.0f",
+                help="خالی = بدون سقف (ردیف آخر)",
+            ),
+            _PRO_TIER_FEE_COL: st.column_config.NumberColumn(
+                "هزینه هر سفارش پرو (تومان)",
+                min_value=0.0,
+                step=500.0,
+                format="%.0f",
+            ),
+        },
+        key=f"pro_tiers_editor_{prefix}",
+    )
+
+
+def _pro_fee_summary(settings: dict[str, Any]) -> str:
+    """Short Persian summary of the Snapp Pro fee settings for detail expanders."""
+    if not settings.get("pro_fee_enabled"):
+        return "غیرفعال"
+    tiers = settings.get("pro_fee_tiers") or []
+    parts = []
+    for tier in tiers:
+        max_t = tier.get("max_toman")
+        fee = float(tier.get("fee_toman", 0.0))
+        label = "به بالا" if max_t is None else f"تا {float(max_t):,.0f}"
+        parts.append(f"{label}: {fee:,.0f}")
+    share = float(settings.get("pro_order_share_pct", 0.0))
+    return f"فعال · سهم سفارش‌های پرو {share:g}٪ · " + " | ".join(parts)
+
+
 def tab_calculator(store: SettingsStore) -> None:
     platforms = platform_options(store)
     if not platforms:
@@ -454,6 +530,16 @@ def tab_calculator(store: SettingsStore) -> None:
             currency,
             badge=result.shipping_badge,
         )
+        if result.pro_fee_full > 0 or result.pro_order_share_pct > 0:
+            render_amount_card(
+                f"هزینه اسنپ پرو ({result.pro_order_share_pct:g}٪ سفارش‌ها)",
+                result.pro_fee,
+                currency,
+            )
+            render_muted_note(
+                "بدترین حالت (۱۰۰٪ سفارش‌های پرو): "
+                + format_amount(result.pro_fee_full, currency)
+            )
         render_amount_card(
             "مبلغ خالص دریافتی از پلتفرم",
             result.net_received,
@@ -707,6 +793,7 @@ def tab_calculator(store: SettingsStore) -> None:
                 "تعداد پیش‌فرض باندل": f"{active.get('bundle_quantity', 3)}",
                 f"کف سود ({active_share})": f"{active.get('floor_profit_pct', 3)}%",
                 "گام زیر رقیب (تومان)": f"{active.get('competitor_step_toman', 1000):,.0f}",
+                "هزینه اسنپ پرو": _pro_fee_summary(active),
             }
         )
 
@@ -972,6 +1059,30 @@ def tab_settings(store: SettingsStore) -> None:
                     step=100.0,
                     format="%.0f",
                 )
+                with st.expander(
+                    "هزینه سفارش‌های اسنپ پرو (Snapp Pro)",
+                    expanded=bool(platform.get("pro_fee_enabled", False)),
+                ):
+                    st.caption(
+                        "این هزینه فقط برای اسنپ‌شاپ است و برای هر سفارش پروی تحویل‌شده یک‌بار، "
+                        "بر اساس مبلغ کل همان سفارش، حساب می‌شود."
+                    )
+                    pro_fee_enabled = st.checkbox(
+                        "هزینه سفارش‌های پرو در محاسبه اعمال شود",
+                        value=bool(platform.get("pro_fee_enabled", False)),
+                    )
+                    pro_order_share_pct = st.number_input(
+                        "سهم سفارش‌های پرو از کل سفارش‌ها (٪)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        value=float(platform.get("pro_order_share_pct", 30.0)),
+                        step=1.0,
+                        help="پیش‌فرض ۳۰٪ (میانه بازه ۲۰ تا ۴۰ درصد). بدترین حالت ۱۰۰٪ در کنار نتیجه نمایش داده می‌شود.",
+                    )
+                    edited_pro_tiers = _pro_tiers_editor(
+                        f"platform_{selected_id}",
+                        platform.get("pro_fee_tiers") or [],
+                    )
                 site_markup_pct = st.number_input(
                     "مارک‌آپ قیمت فروش سایت (٪)",
                     min_value=0.0,
@@ -1007,6 +1118,9 @@ def tab_settings(store: SettingsStore) -> None:
                             "bundle_quantity": int(bundle_quantity),
                             "floor_profit_pct": floor_profit_pct,
                             "competitor_step_toman": competitor_step,
+                            "pro_fee_enabled": bool(pro_fee_enabled),
+                            "pro_order_share_pct": float(pro_order_share_pct),
+                            "pro_fee_tiers": _parse_pro_tiers_editor(edited_pro_tiers),
                             "default_currency": default_currency,
                         }
                     )
@@ -1317,6 +1431,16 @@ def tab_blackfriday(store: SettingsStore) -> None:
             currency,
             badge=result.shipping_badge,
         )
+        if result.pro_fee_full > 0 or result.pro_order_share_pct > 0:
+            render_amount_card(
+                f"هزینه اسنپ پرو ({result.pro_order_share_pct:g}٪ سفارش‌ها)",
+                result.pro_fee,
+                currency,
+            )
+            render_muted_note(
+                "بدترین حالت (۱۰۰٪ سفارش‌های پرو): "
+                + format_amount(result.pro_fee_full, currency)
+            )
         render_amount_card("مبلغ خالص دریافتی از پلتفرم", result.net_received, currency)
 
     if current_raw.strip():
@@ -1835,8 +1959,18 @@ def _catalog_table(
 ) -> pd.DataFrame:
     rows = []
     for product in products:
-        snap = snappshop_quote(product, channels["snappshop"], rates)
-        digi = snappshop_quote(product, channels["digikala"], rates)
+        snap = snappshop_quote(
+            product,
+            channels["snappshop"],
+            rates,
+            basis=str(channels["snappshop"].get("profit_basis", "markup")),
+        )
+        digi = snappshop_quote(
+            product,
+            channels["digikala"],
+            rates,
+            basis=str(channels["digikala"].get("profit_basis", "markup")),
+        )
         site = best_site_price(product, channels["site"])
         rows.append(
             {
@@ -1884,10 +2018,21 @@ def _snap_frame(breakdown: PriceBreakdown, margin: PriceBreakdown | None) -> pd.
         (f"زیرساخت ({breakdown.infra_fee_pct:g}٪)", -breakdown.infra_fee),
         (f"مالیات ({breakdown.vat_pct:g}٪)", -breakdown.vat_amount),
         (f"ارسال ({breakdown.shipping_badge})", -breakdown.shipping),
-        ("خالص دریافتی", breakdown.net_received),
-        ("سود خالص", breakdown.profit),
-        ("قیمت فروش (مارک‌آپ)", breakdown.sell_price),
     ]
+    if breakdown.pro_fee_full > 0 or breakdown.pro_fee > 0:
+        rows.append(
+            (
+                f"هزینه اسنپ پرو ({breakdown.pro_order_share_pct:g}٪ سفارش‌ها)",
+                -breakdown.pro_fee,
+            )
+        )
+    rows.extend(
+        [
+            ("خالص دریافتی", breakdown.net_received),
+            ("سود خالص", breakdown.profit),
+            ("قیمت فروش (مارک‌آپ)", breakdown.sell_price),
+        ]
+    )
     if margin is not None:
         rows.append(("قیمت فروش (مارجین)", margin.sell_price))
     return pd.DataFrame(rows, columns=["شرح", "مبلغ (تومان)"])
@@ -1972,8 +2117,18 @@ def _render_product_detail(
         f" · صفحه {product.source_page} · شناسه {product.id}"
     )
 
-    snap = snappshop_quote(product, channels["snappshop"], rates)
-    digi = snappshop_quote(product, channels["digikala"], rates)
+    snap = snappshop_quote(
+        product,
+        channels["snappshop"],
+        rates,
+        basis=str(channels["snappshop"].get("profit_basis", "markup")),
+    )
+    digi = snappshop_quote(
+        product,
+        channels["digikala"],
+        rates,
+        basis=str(channels["digikala"].get("profit_basis", "markup")),
+    )
     site = best_site_price(product, channels["site"])
     paid, free, site_status = site_quotes(product, channels["site"])
 
@@ -2007,6 +2162,11 @@ def _render_product_detail(
                 hide_index=True,
                 use_container_width=True,
             )
+            if snap.breakdown.pro_fee_full > 0:
+                st.caption(
+                    "هزینه اسنپ پرو در بدترین حالت (۱۰۰٪ سفارش‌های پرو): "
+                    f"{_money(snap.breakdown.pro_fee_full)} تومان"
+                )
             st.caption(
                 f"سود {snap.breakdown.actual_profit_pct:.1f}٪ · "
                 f"مارجین {snap.breakdown.margin_pct:.1f}٪"
@@ -2375,6 +2535,12 @@ def tab_catalog_channels(
             step=0.5,
             value=float(channel.profit_pct),
         )
+        basis = st.selectbox(
+            "مبنای سود",
+            ["markup", "margin"],
+            index=0 if channel.profit_basis == "markup" else 1,
+            format_func=_basis_option_label,
+        )
         floor_profit_pct = st.number_input(
             "کف سود ٪ (هشدار)",
             min_value=0.0,
@@ -2434,16 +2600,30 @@ def tab_catalog_channels(
                 step=1000.0,
                 value=float(channel.shipping_ceiling_toman),
             )
+            if choice == "snappshop":
+                st.markdown("**هزینه سفارش‌های اسنپ پرو**")
+                st.caption(
+                    "یک هزینه ثابت برای هر سفارش پروی تحویل‌شده، بر اساس مبلغ کل همان سفارش. "
+                    "برای باندل، مبلغ کل باندل ملاک است و هزینه فقط یک‌بار گرفته می‌شود."
+                )
+                pro_fee_enabled = st.checkbox(
+                    "هزینه سفارش‌های پرو در محاسبه اعمال شود",
+                    value=bool(channel.pro_fee_enabled),
+                )
+                pro_order_share_pct = st.number_input(
+                    "سهم سفارش‌های پرو از کل سفارش‌ها (٪)",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(channel.pro_order_share_pct),
+                    step=1.0,
+                    help="پیش‌فرض ۳۰٪؛ بدترین حالت ۱۰۰٪ در کنار نتیجه نمایش داده می‌شود.",
+                )
+                edited_pro_tiers = _pro_tiers_editor(
+                    f"channel_{choice}", channel.pro_fee_tiers
+                )
             notes = st.text_area("یادداشت", value=channel.notes)
         else:
-            c1, c2 = st.columns(2)
-            basis = c1.selectbox(
-                "مبنای سود",
-                ["markup", "margin"],
-                index=0 if channel.profit_basis == "markup" else 1,
-                format_func=lambda b: "مارک‌آپ (٪ خرید)" if b == "markup" else "مارجین (٪ فروش)",
-            )
-            threshold = c2.number_input(
+            threshold = st.number_input(
                 "آستانه ارسال رایگان (تومان)",
                 min_value=0.0,
                 step=100_000.0,
@@ -2483,6 +2663,7 @@ def tab_catalog_channels(
             {
                 "ready": bool(ready),
                 "profit_pct": float(profit_pct),
+                "profit_basis": basis,
                 "floor_profit_pct": float(floor_profit_pct),
                 "rounding_toman": float(rounding),
                 "notes": notes.strip(),
@@ -2500,17 +2681,28 @@ def tab_catalog_channels(
                     "shipping_ceiling_toman": float(shipping_ceiling),
                 }
             )
+            if choice == "snappshop":
+                data.update(
+                    {
+                        "pro_fee_enabled": bool(pro_fee_enabled),
+                        "pro_order_share_pct": float(pro_order_share_pct),
+                        "pro_fee_tiers": _parse_pro_tiers_editor(edited_pro_tiers),
+                    }
+                )
         else:
             data.update(
                 {
-                    "profit_basis": basis,
                     "free_shipping_threshold_toman": float(threshold),
                     "shipping_cost_toman": float(shipping_cost),
                     "customer_shipping_cost_toman": float(customer_shipping),
                     "reference_method_id": reference,
                 }
             )
-        channels_store.upsert_channel(ChannelConfig.from_dict(data))
+        try:
+            channels_store.upsert_channel(ChannelConfig.from_dict(data))
+        except ValueError as exc:
+            st.error(str(exc))
+            return
         st.success("تنظیمات کانال ذخیره شد.")
         st.rerun()
 

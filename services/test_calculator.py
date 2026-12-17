@@ -18,8 +18,10 @@ from services.calculator import (  # noqa: E402
     calculate_bundle,
     calculate_competitive_price,
     calculate_price,
+    default_pro_fee_tiers,
     list_price_for_discount,
     min_profitable_quantity,
+    pro_order_fee,
     profit_pct_for_basis,
     profit_status,
 )
@@ -393,16 +395,145 @@ def test_settings_profit_basis_default_and_validation():
         store = SettingsStore(Path(tmp) / "platforms.json")
         platform = store.get_platform("snappshop")
         assert platform and platform["profit_basis"] == "markup"
+        assert platform["pro_fee_enabled"] is True
+        assert platform["pro_order_share_pct"] == 30.0
+        assert len(platform["pro_fee_tiers"]) == 4
         saved = store.upsert_platform(
-            {"id": "snappshop", "name": "اسنپ", "profit_basis": "margin"}
+            {
+                "id": "snappshop",
+                "name": "اسنپ",
+                "profit_basis": "margin",
+                "pro_fee_enabled": True,
+                "pro_order_share_pct": 40,
+            }
         )
         assert saved["profit_basis"] == "margin"
+        assert saved["pro_order_share_pct"] == 40.0
         try:
             store.upsert_platform({"id": "snappshop", "name": "اسنپ", "profit_basis": "bad"})
         except ValueError:
             pass
         else:
             raise AssertionError("bad profit_basis accepted")
+        try:
+            store.upsert_platform(
+                {"id": "snappshop", "name": "اسنپ", "pro_order_share_pct": 150}
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("bad pro_order_share_pct accepted")
+
+
+def test_pro_fee_tiers_and_order_value():
+    tiers = default_pro_fee_tiers()
+    assert pro_order_fee(100_000, tiers) == 8_000
+    assert pro_order_fee(249_999, tiers) == 8_000
+    assert pro_order_fee(250_000, tiers) == 19_500
+    assert pro_order_fee(450_000, tiers) == 23_500
+    assert pro_order_fee(1_200_000, tiers) == 27_000
+    assert pro_order_fee(99_000_000, tiers) == 27_000
+
+
+def test_pro_fee_applies_to_single_with_share_and_worst_case():
+    base_cfg = {**SNAPP, "vat_pct": 10, "partner_discount_pct": 10, "profit_pct": 10.0}
+    pro_cfg = {
+        **base_cfg,
+        "pro_fee_enabled": True,
+        "pro_order_share_pct": 30,
+        "pro_fee_tiers": default_pro_fee_tiers(),
+    }
+    plain = calculate_price(1_340_000, base_cfg, "toman")
+    pro = calculate_price(1_340_000, pro_cfg, "toman")
+    assert pro.sell_price > plain.sell_price
+    tier_fee = pro_order_fee(pro.sell_price)
+    assert pro.pro_fee_full == tier_fee
+    assert abs(pro.pro_fee - pro.pro_fee_full * 0.30) < 1e-6
+    assert pro.profit >= pro.target_net - pro.effective_base - 1e-6
+    # share 0: fee is still reported for the worst case, but nothing is deducted
+    share0 = calculate_price(
+        1_340_000, {**pro_cfg, "pro_order_share_pct": 0}, "toman"
+    )
+    assert share0.pro_fee == 0 and share0.sell_price == plain.sell_price
+    assert share0.pro_fee_full == pro_order_fee(share0.sell_price)
+    # 100% Pro orders: expected fee equals the full fee and the price is highest
+    full = calculate_price(
+        1_340_000, {**pro_cfg, "pro_order_share_pct": 100}, "toman"
+    )
+    assert full.pro_fee == full.pro_fee_full == pro_order_fee(full.sell_price)
+    assert full.sell_price > pro.sell_price
+    # margin basis also meets the target after the Pro fee
+    mg = calculate_price(1_340_000, pro_cfg, "toman", basis="margin")
+    assert abs(mg.margin_pct - 10.0) < 0.1
+    assert mg.pro_fee_full == pro_order_fee(mg.sell_price)
+
+
+def test_pro_fee_applies_once_per_bundle_order():
+    cfg = {
+        **SNAPP,
+        "vat_pct": 10,
+        "partner_discount_pct": 10,
+        "profit_pct": 10.0,
+        "pro_fee_enabled": True,
+        "pro_order_share_pct": 30,
+        "pro_fee_tiers": default_pro_fee_tiers(),
+    }
+    plain = calculate_bundle(1_340_000, {**cfg, "pro_fee_enabled": False}, 3, "toman")
+    bun = calculate_bundle(1_340_000, cfg, 3, "toman")
+    assert bun.bundle.sell_price > plain.bundle.sell_price
+    # total bundle order > 1.2M -> top tier, charged once (not 3x the single fee)
+    assert bun.bundle.pro_fee_full == 27_000
+    assert abs(bun.bundle.pro_fee - 8_100) < 1e-6
+    assert bun.single.pro_fee_full == pro_order_fee(bun.single.sell_price)
+    assert bun.bundle.pro_fee < 3 * bun.single.pro_fee
+    assert bun.bundle.profit >= bun.bundle.target_net - bun.bundle.effective_base - 1e-6
+
+
+def test_pro_fee_applies_to_competitive_floor_and_fixed_price():
+    cfg = {
+        **SNAPP,
+        "vat_pct": 10,
+        "partner_discount_pct": 10,
+        "floor_profit_pct": 3,
+        "competitor_step_toman": 1000,
+        "pro_fee_enabled": True,
+        "pro_order_share_pct": 30,
+        "pro_fee_tiers": default_pro_fee_tiers(),
+    }
+    plain = calculate_competitive_price(
+        1_340_000, {**cfg, "pro_fee_enabled": False}, None, currency="toman"
+    )
+    pro = calculate_competitive_price(1_340_000, cfg, None, currency="toman")
+    assert pro.floor.sell_price > plain.floor.sell_price
+    assert pro.recommended.sell_price > plain.recommended.sell_price
+    assert pro.recommended.pro_fee_full == pro_order_fee(pro.recommended.sell_price)
+    fixed = calculate_price(
+        1_340_000, cfg, "toman", fixed_sell_price=1_500_000
+    )
+    assert fixed.pro_fee_full == 27_000
+    assert abs(fixed.pro_fee - 8_100) < 1e-6
+
+
+def test_batch_pro_fee_columns():
+    df = pd.DataFrame({"قیمت لیست": [1_340_000]})
+    cfg = {
+        **SNAPP,
+        "vat_pct": 10,
+        "partner_discount_pct": 10,
+        "profit_pct": 10.0,
+        "pro_fee_enabled": True,
+        "pro_order_share_pct": 30,
+        "pro_fee_tiers": default_pro_fee_tiers(),
+    }
+    out = process_dataframe(
+        df, cfg, base_price_column="قیمت لیست", currency="toman", bundle_quantity=3
+    )
+    expected = calculate_price(1_340_000, cfg, "toman")
+    assert "هزینه اسنپ پرو" in out.columns
+    assert "هزینه اسنپ پرو (۱۰۰٪ سفارش‌ها)" in out.columns
+    assert out.loc[0, "هزینه اسنپ پرو"] == round(expected.pro_fee)
+    assert out.loc[0, "هزینه اسنپ پرو (۱۰۰٪ سفارش‌ها)"] == round(expected.pro_fee_full)
+    assert out.loc[0, "قیمت فروش در پلتفرم"] == round(expected.sell_price)
 
 
 if __name__ == "__main__":

@@ -30,11 +30,120 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 Currency = Literal["rial", "toman"]
 
 RIAL_PER_TOMAN = 10
+
+# Snapp Pro order fee table (toman): order value below max_toman is charged
+# fee_toman for each delivered Pro order (the last row is open-ended).
+DEFAULT_PRO_FEE_TIERS: tuple[dict[str, float | None], ...] = (
+    {"max_toman": 250_000.0, "fee_toman": 8_000.0},
+    {"max_toman": 450_000.0, "fee_toman": 19_500.0},
+    {"max_toman": 1_200_000.0, "fee_toman": 23_500.0},
+    {"max_toman": None, "fee_toman": 27_000.0},
+)
+
+DEFAULT_PRO_ORDER_SHARE_PCT = 30.0
+
+
+def default_pro_fee_tiers() -> list[dict[str, float | None]]:
+    """Fresh copy of the default Snapp Pro fee table."""
+    return [dict(tier) for tier in DEFAULT_PRO_FEE_TIERS]
+
+
+def normalize_pro_fee_tiers(tiers: Any) -> list[dict[str, float | None]]:
+    """Validate and sort the Pro fee table (finite limits first, open-ended last)."""
+    if not tiers:
+        return default_pro_fee_tiers()
+    normalized: list[dict[str, float | None]] = []
+    for tier in tiers:
+        if not isinstance(tier, Mapping):
+            continue
+        try:
+            fee = float(tier.get("fee_toman", 0.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("مبلغ هزینه اسنپ پرو نامعتبر است.") from exc
+        if fee < 0:
+            raise ValueError("مبلغ هزینه اسنپ پرو نمی‌تواند منفی باشد.")
+        raw_max = tier.get("max_toman")
+        max_t: float | None
+        if raw_max is None or raw_max == "":
+            max_t = None
+        else:
+            try:
+                max_t = float(raw_max)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("سقف مبلغ سفارش اسنپ پرو نامعتبر است.") from exc
+            if max_t <= 0:
+                raise ValueError("سقف مبلغ سفارش اسنپ پرو باید بیشتر از صفر باشد.")
+        normalized.append({"max_toman": max_t, "fee_toman": fee})
+    if not normalized:
+        return default_pro_fee_tiers()
+    finite = sorted(
+        (tier for tier in normalized if tier["max_toman"] is not None),
+        key=lambda tier: float(tier["max_toman"]),  # type: ignore[arg-type]
+    )
+    open_ended = [tier for tier in normalized if tier["max_toman"] is None]
+    if open_ended:
+        last = open_ended[0]
+    else:
+        last = {
+            "max_toman": None,
+            "fee_toman": float(finite[-1]["fee_toman"]) if finite else 0.0,
+        }
+    return finite + [last]
+
+
+def pro_fee_config(
+    settings: Mapping[str, Any],
+) -> tuple[bool, float, list[dict[str, float | None]]]:
+    """Return ``(enabled, share_pct, tiers)`` for the Pro order fee."""
+    enabled = bool(settings.get("pro_fee_enabled", False))
+    try:
+        share = float(settings.get("pro_order_share_pct", DEFAULT_PRO_ORDER_SHARE_PCT))
+    except (TypeError, ValueError):
+        share = DEFAULT_PRO_ORDER_SHARE_PCT
+    share = min(max(share, 0.0), 100.0)
+    tiers = normalize_pro_fee_tiers(settings.get("pro_fee_tiers"))
+    return enabled, share, tiers
+
+
+def pro_order_fee(
+    order_value_toman: float,
+    tiers: Sequence[Mapping[str, Any]] | None = None,
+) -> float:
+    """Full Snapp Pro fee (toman) for an order whose value is ``order_value_toman``."""
+    normalized = normalize_pro_fee_tiers(tiers)
+    value = max(0.0, float(order_value_toman))
+    for tier in normalized:
+        max_t = tier["max_toman"]
+        if max_t is None or value < float(max_t):
+            return float(tier["fee_toman"])
+    return float(normalized[-1]["fee_toman"])
+
+
+def pro_fee_for_order(
+    order_value: float,
+    settings: Mapping[str, Any],
+    currency: Currency | None = None,
+    *,
+    share_pct: float | None = None,
+) -> tuple[float, float]:
+    """Return ``(expected_fee, full_fee)`` in the calculation currency.
+
+    ``expected_fee`` applies the configured share of Pro orders; ``full_fee`` is
+    the worst case where every order is a Pro order (share = 100%).
+    """
+    enabled, configured_share, tiers = pro_fee_config(settings)
+    if not enabled:
+        return 0.0, 0.0
+    cur: Currency = currency or settings.get("default_currency", "toman")  # type: ignore[assignment]
+    share = configured_share if share_pct is None else min(max(float(share_pct), 0.0), 100.0)
+    full_toman = pro_order_fee(to_toman(order_value, cur), tiers)
+    full_fee = _from_toman(full_toman, cur)
+    return _from_toman(full_toman * share / 100.0, cur), full_fee
 
 
 @dataclass(frozen=True)
@@ -68,6 +177,10 @@ class PriceBreakdown:
     site_markup_pct: float
     site_price: float
     margin_pct: float = 0.0  # actual profit relative to selling price
+    # --- Snapp Pro order fee (Snappshop only) ------------------------------
+    pro_fee: float = 0.0  # expected fee (tier fee × Pro order share %)
+    pro_fee_full: float = 0.0  # worst case (tier fee at 100% Pro orders)
+    pro_order_share_pct: float = 0.0  # configured share of Pro orders
 
     @property
     def total_cost(self) -> float:
@@ -242,16 +355,62 @@ def calculate_price(
 
     floor, ceiling = _shipping_bounds(settings, cur)
     k = 1.0 - fee_rate * (1.0 + vat_rate) - infra_rate * (1.0 + (vat_rate if vat_on_infra else 0.0))
+    grid_cur = _from_toman(rounding_toman, cur)
+    pro_enabled, pro_share_pct, pro_tiers = pro_fee_config(settings)
+
+    def _solve_with_fee(fee_cur: float) -> float:
+        if basis == "margin":
+            # net = p*k - shipping(p) - fee and profit = m*p
+            # => p*(k - m) - shipping(p) = buy + fee
+            raw = solve_sell_price(
+                effective_base + fee_cur, k - profit_pct / 100.0, ship_rate, floor, ceiling
+            )
+        else:
+            raw = solve_sell_price(target_net + fee_cur, k, ship_rate, floor, ceiling)
+        return _round_up(raw, grid_cur)
 
     if fixed_sell_price is None:
-        if basis == "margin":
-            # net = p*k - shipping(p) and profit = m*p  =>  p*(k - m) - shipping(p) = buy
-            raw_price = solve_sell_price(effective_base, k - profit_pct / 100.0, ship_rate, floor, ceiling)
+        if pro_enabled and pro_share_pct > 0:
+            # The Pro fee is a step function of the final order value, so try
+            # each tier fee and keep prices whose tier matches that fee.
+            candidates: list[float] = []
+            for full_fee_toman in sorted({float(tier["fee_toman"]) for tier in pro_tiers}):
+                fee_cur = _from_toman(full_fee_toman * pro_share_pct / 100.0, cur)
+                candidate = _solve_with_fee(fee_cur)
+                actual_full_toman = pro_order_fee(to_toman(candidate, cur), pro_tiers)
+                actual_fee = _from_toman(
+                    actual_full_toman * pro_share_pct / 100.0, cur
+                )
+                if abs(actual_fee - fee_cur) <= max(1e-6, grid_cur * 1e-9):
+                    candidates.append(candidate)
+            if candidates:
+                sell_price = min(candidates)
+            else:
+                sell_price = _solve_with_fee(0.0)
+                for _ in range(len(pro_tiers) + 2):
+                    actual_full_toman = pro_order_fee(to_toman(sell_price, cur), pro_tiers)
+                    fee_cur = _from_toman(
+                        actual_full_toman * pro_share_pct / 100.0, cur
+                    )
+                    next_price = _solve_with_fee(fee_cur)
+                    if abs(next_price - sell_price) < 1e-9:
+                        sell_price = next_price
+                        break
+                    sell_price = next_price
         else:
-            raw_price = solve_sell_price(target_net, k, ship_rate, floor, ceiling)
-        sell_price = _round_up(raw_price, _from_toman(rounding_toman, cur))
+            sell_price = _solve_with_fee(0.0)
     else:
         sell_price = float(fixed_sell_price)
+
+    if pro_enabled:
+        pro_full_toman = pro_order_fee(to_toman(sell_price, cur), pro_tiers)
+        pro_fee_full = _from_toman(pro_full_toman, cur)
+        pro_fee = _from_toman(pro_full_toman * pro_share_pct / 100.0, cur)
+        pro_share_recorded = pro_share_pct
+    else:
+        pro_fee = 0.0
+        pro_fee_full = 0.0
+        pro_share_recorded = 0.0
 
     # Re-derive every deduction from the (rounded) selling price.
     platform_fee = sell_price * fee_rate
@@ -267,7 +426,7 @@ def calculate_price(
     else:
         shipping_badge = _pct_label(shipping_pct)
 
-    net_received = sell_price - platform_fee - infra_fee - vat_amount - shipping
+    net_received = sell_price - platform_fee - infra_fee - vat_amount - shipping - pro_fee
     profit = net_received - effective_base
     actual_profit_pct = (profit / effective_base * 100.0) if effective_base > 0 else 0.0
     margin_pct = (profit / sell_price * 100.0) if sell_price > 0 else 0.0
@@ -300,6 +459,9 @@ def calculate_price(
         site_markup_pct=site_markup_pct,
         site_price=site_price,
         margin_pct=margin_pct,
+        pro_fee=pro_fee,
+        pro_fee_full=pro_fee_full,
+        pro_order_share_pct=pro_share_recorded,
     )
 
 

@@ -12,6 +12,12 @@ from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import Any, Literal
 
+from services.calculator import (
+    DEFAULT_PRO_ORDER_SHARE_PCT,
+    default_pro_fee_tiers,
+    normalize_pro_fee_tiers,
+)
+
 ChannelType = Literal["snappshop", "digikala", "site"]
 PaymentMethod = Literal["snappay", "trebi", "direct"]
 
@@ -74,7 +80,12 @@ class ChannelConfig:
     
     # Rounding
     rounding_toman: float = 1000.0
-    
+
+    # Snapp Pro order fee (Snappshop only): fixed fee per Pro order by order value
+    pro_fee_enabled: bool = False
+    pro_order_share_pct: float = DEFAULT_PRO_ORDER_SHARE_PCT
+    pro_fee_tiers: list[dict[str, Any]] = field(default_factory=default_pro_fee_tiers)
+
     # Payment methods (for Site only)
     payment_methods: list[PaymentMethodConfig] = field(default_factory=list)
     reference_method_id: str = ""  # site price is solved from this method (worst case)
@@ -98,6 +109,13 @@ class ChannelConfig:
             PaymentMethodConfig.from_dict(m)
             for m in data.pop("payment_methods", [])
         ]
+        data["pro_fee_enabled"] = bool(data.get("pro_fee_enabled", False))
+        try:
+            share = float(data.get("pro_order_share_pct", DEFAULT_PRO_ORDER_SHARE_PCT))
+        except (TypeError, ValueError):
+            share = DEFAULT_PRO_ORDER_SHARE_PCT
+        data["pro_order_share_pct"] = min(max(share, 0.0), 100.0)
+        data["pro_fee_tiers"] = normalize_pro_fee_tiers(data.get("pro_fee_tiers"))
         config = ChannelConfig(**data)
         config.payment_methods = payment_methods
         return config
@@ -130,6 +148,9 @@ class ChannelsStore:
                     "profit_pct": 11.0,
                     "profit_basis": "markup",
                     "rounding_toman": 1000.0,
+                    "pro_fee_enabled": True,
+                    "pro_order_share_pct": DEFAULT_PRO_ORDER_SHARE_PCT,
+                    "pro_fee_tiers": default_pro_fee_tiers(),
                     "enabled": True,
                     "ready": True,
                     "payment_methods": [],
@@ -215,7 +236,15 @@ class ChannelsStore:
     
     def _read(self) -> dict[str, Any]:
         with self.path.open("r", encoding="utf-8") as fh:
-            return json.load(fh)
+            data = json.load(fh)
+        for channel in data.get("channels", []):
+            # Existing Snappshop config created before the Pro fee rollout.
+            if "pro_fee_enabled" not in channel and channel.get("id") == "snappshop":
+                channel["pro_fee_enabled"] = True
+            channel.setdefault("pro_order_share_pct", DEFAULT_PRO_ORDER_SHARE_PCT)
+            if "pro_fee_tiers" not in channel:
+                channel["pro_fee_tiers"] = default_pro_fee_tiers()
+        return data
     
     def _write(self, data: dict[str, Any]) -> None:
         with self.path.open("w", encoding="utf-8") as fh:
