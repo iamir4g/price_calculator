@@ -1,0 +1,154 @@
+{
+  "channels": [
+    {
+      "id": "snappshop",
+      "name": "اسنپ شاپ",
+      "infra_fee_pct": 0.6,
+      "vat_pct": 10.0,
+      "vat_on_infra": true,
+      "shipping_pct": 7.0,
+      "shipping_floor_toman": 30000.0,
+      "shipping_ceiling_toman": 190000.0,
+      "profit_pct": 11.0,
+      "profit_basis": "markup",
+      "rounding_toman": 1000.0,
+      "pro_fee_enabled": true,
+      "pro_order_share_pct": 30.0,
+      "pro_fee_tiers": [
+        {
+          "max_toman": 250000.0,
+          "fee_toman": 8000.0
+        },
+        {
+          "max_toman": 450000.0,
+          "fee_toman": 19500.0
+        },
+        {
+          "max_toman": 1200000.0,
+          "fee_toman": 23500.0
+        },
+        {
+          "max_toman": null,
+          "fee_toman": 27000.0
+        }
+      ],
+      "enabled": true,
+      "ready": true,
+      "payment_methods": []
+    },
+    {
+      "id": "digikala",
+      "name": "دیجی کالا",
+      "infra_fee_pct": 0.0,
+      "vat_pct": 10.0,
+      "vat_on_infra": true,
+      "shipping_pct": 0.0,
+      "shipping_floor_toman": 0.0,
+      "shipping_ceiling_toman": 0.0,
+      "profit_pct": 10.0,
+      "profit_basis": "markup",
+      "rounding_toman": 1000.0,
+      "enabled": true,
+      "ready": false,
+      "payment_methods": [],
+      "notes": "تنظیم نشده",
+      "pro_order_share_pct": 30.0,
+      "pro_fee_tiers": [
+        {
+          "max_toman": 250000.0,
+          "fee_toman": 8000.0
+        },
+        {
+          "max_toman": 450000.0,
+          "fee_toman": 19500.0
+        },
+        {
+          "max_toman": 1200000.0,
+          "fee_toman": 23500.0
+        },
+        {
+          "max_toman": null,
+          "fee_toman": 27000.0
+        }
+      ]
+    },
+    {
+      "id": "site",
+      "name": "سایت",
+      "infra_fee_pct": 0.0,
+      "vat_on_infra": false,
+      "shipping_pct": 0.0,
+      "shipping_floor_toman": 0.0,
+      "shipping_ceiling_toman": 0.0,
+      "free_shipping_threshold_toman": 5000000,
+      "shipping_cost_toman": 600000,
+      "customer_shipping_cost_toman": 0.0,
+      "profit_pct": 13.0,
+      "profit_basis": "markup",
+      "rounding_toman": 1000.0,
+      "enabled": true,
+      "ready": true,
+      "payment_methods": [
+        {
+          "id": "site_snappay",
+          "name": "اسنپ‌پی",
+          "channel": "site",
+          "method": "snappay",
+          "platform_fee_pct": 13.0,
+          "vat_pct": 10.0,
+          "shipping_fee_pct": 0.0,
+          "fixed_fee_toman": 0.0,
+          "settlement_days": 60,
+          "installments": 1,
+          "enabled": true
+        },
+        {
+          "id": "site_trebi",
+          "name": "ترب‌پی",
+          "channel": "site",
+          "method": "trebi",
+          "platform_fee_pct": 6.0,
+          "vat_pct": 10.0,
+          "shipping_fee_pct": 0.0,
+          "fixed_fee_toman": 0.0,
+          "settlement_days": 30,
+          "installments": 4,
+          "enabled": true
+        },
+        {
+          "id": "site_direct",
+          "name": "درگاه مستقیم",
+          "channel": "site",
+          "method": "direct",
+          "platform_fee_pct": 0.0,
+          "vat_pct": 0.0,
+          "shipping_fee_pct": 0.0,
+          "fixed_fee_toman": 0.0,
+          "settlement_days": 0,
+          "installments": 1,
+          "enabled": true
+        }
+      ],
+      "reference_method_id": "site_snappay",
+      "pro_order_share_pct": 30.0,
+      "pro_fee_tiers": [
+        {
+          "max_toman": 250000.0,
+          "fee_toman": 8000.0
+        },
+        {
+          "max_toman": 450000.0,
+          "fee_toman": 19500.0
+        },
+        {
+          "max_toman": 1200000.0,
+          "fee_toman": 23500.0
+        },
+        {
+          "max_toman": null,
+          "fee_toman": 27000.0
+        }
+      ]
+    }
+  ]
+}
